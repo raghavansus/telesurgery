@@ -30,6 +30,7 @@ class MotionScaleDevice:
         self.latest_rotation_deg = 0.0
         self.reading_count = 0
         self.last_error = None
+        self.log = None  # optional MotionScaleLog; set by the entry point
 
     def connect(self):
         import serial  # imported lazily so parsing/tests don't need pyserial installed as hardware
@@ -70,6 +71,8 @@ class MotionScaleDevice:
         except Exception as exc:
             self.last_error = str(exc)
             self.connected = False
+            if self.log:
+                self.log.note(f"serial read failed, device marked disconnected: {exc}")
             return False
 
         updated = False
@@ -82,5 +85,9 @@ class MotionScaleDevice:
                 self.latest_distance_mm, self.latest_rotation_deg = parsed
                 self.reading_count += 1
                 updated = True
+                if self.log:
+                    self.log.reading(line, *parsed)
+            elif self.log and line.strip():
+                self.log.bad_line(line)
 
         return updated

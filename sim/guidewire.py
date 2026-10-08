@@ -18,9 +18,6 @@ TOTAL_WIRE_LENGTH = SHAFT_LENGTH + TIP_LENGTH
 SHAFT_RADIUS = 0.445
 TIP_RADIUS = 0.320
 
-NUMBER_OF_BEAMS = 172 + 12
-NUMBER_OF_NODES = NUMBER_OF_BEAMS + 1
-
 # Phantom centerline begins at z = -8 mm (see sim/phantoms/networks.py
 # START). Deployment origin sits there; the wire is pushed an
 # additional DESIRED_INITIAL_DEPTH past the formal vessel entry so it
@@ -30,12 +27,36 @@ DESIRED_INITIAL_DEPTH = 15.0
 INITIAL_INSERTION = PHANTOM_ENTRY_EXTENSION + DESIRED_INITIAL_DEPTH
 
 
-def add_guidewire(rootNode, deployment_origin_z=-8.0):
+def add_guidewire(rootNode, deployment_origin_z=-8.0, length_scale=1.0):
     """
     Build the full BeamAdapter guidewire (rest shape, active wire,
     solvers, collision model, visual model, deployment controller) on
     rootNode and return (deploy_controller, total_wire_length).
+
+    `length_scale` stretches shaft/tip length AND beam count together
+    (so per-beam resolution -- beam length in mm -- stays the same as
+    the base 180mm wire), for phantoms whose modeled routes are longer
+    than the base guidewire can reach. Default 1.0 reproduces the
+    original wire exactly, so phantoms that don't pass this parameter
+    are byte-for-byte unaffected.
     """
+
+    shaft_length = SHAFT_LENGTH * length_scale
+    tip_length = TIP_LENGTH * length_scale
+    total_wire_length = shaft_length + tip_length
+
+    shaft_beams = round(165 * length_scale)
+    tip_beams = round(12 * length_scale)
+
+    # NB: this reproduces the original module-level NUMBER_OF_BEAMS
+    # constant (172 + 12 = 184), which does NOT equal shaft_beams +
+    # tip_beams (165 + 12 = 177) above -- a pre-existing mismatch in
+    # the validated original code (RegularGridTopology's node count
+    # was never actually tied to the rod sections' own beam counts).
+    # Preserved exactly (scaled) rather than "corrected", so
+    # length_scale=1.0 reproduces the original topology byte-for-byte.
+    number_of_beams = round((172 + 12) * length_scale)
+    number_of_nodes = number_of_beams + 1
 
     # ============================================================
     # GUIDEWIRE REST SHAPE
@@ -50,10 +71,10 @@ def add_guidewire(rootNode, deployment_origin_z=-8.0):
         poissonRatio=0.30,
         radius=SHAFT_RADIUS,
         massDensity=GUIDEWIRE_DENSITY,
-        nbBeams=165,
-        nbEdgesCollis=165,
-        nbEdgesVisu=330,
-        length=SHAFT_LENGTH,
+        nbBeams=shaft_beams,
+        nbEdgesCollis=shaft_beams,
+        nbEdgesVisu=shaft_beams * 2,
+        length=shaft_length,
     )
 
     rest.addObject(
@@ -63,10 +84,10 @@ def add_guidewire(rootNode, deployment_origin_z=-8.0):
         poissonRatio=0.45,
         radius=TIP_RADIUS,
         massDensity=GUIDEWIRE_DENSITY,
-        nbBeams=12,
-        nbEdgesCollis=12,
-        nbEdgesVisu=48,
-        length=TIP_LENGTH,
+        nbBeams=tip_beams,
+        nbEdgesCollis=tip_beams,
+        nbEdgesVisu=tip_beams * 4,
+        length=tip_length,
         spireDiameter=16.0,
         spireHeight=0.0,
     )
@@ -115,7 +136,7 @@ def add_guidewire(rootNode, deployment_origin_z=-8.0):
     wire.addObject(
         "RegularGridTopology",
         name="MeshLines",
-        nx=NUMBER_OF_NODES,
+        nx=number_of_nodes,
         ny=1,
         nz=1,
         xmin=0.0, xmax=0.0,
@@ -267,10 +288,11 @@ def add_guidewire(rootNode, deployment_origin_z=-8.0):
     print(
         "GUIDEWIRE | "
         f"diameter={SHAFT_RADIUS * 2.0:.3f} mm | "
-        f"length={TOTAL_WIRE_LENGTH:.1f} mm | "
-        f"shaft={SHAFT_LENGTH:.1f} mm | "
-        f"tip={TIP_LENGTH:.1f} mm | "
-        f"beams={NUMBER_OF_BEAMS}"
+        f"length={total_wire_length:.1f} mm | "
+        f"shaft={shaft_length:.1f} mm | "
+        f"tip={tip_length:.1f} mm | "
+        f"beams={number_of_beams} | "
+        f"length_scale={length_scale}"
     )
 
-    return deploy_controller, TOTAL_WIRE_LENGTH
+    return deploy_controller, total_wire_length

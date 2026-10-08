@@ -1,10 +1,12 @@
 # sim/phantoms/networks.py
 #
-# Four purpose-designed experimental phantoms, informed by realistic
-# ImageCAS coronary-artery features (curvature, bifurcation/branch
-# angles, tortuosity, diameter tapering) but deliberately kept easy
-# and reliable to navigate: no stenosis, no hairpin turns, no lumens
-# narrower than a few guidewire diameters.
+# Eight purpose-designed experimental phantoms: four original,
+# informed by realistic ImageCAS coronary-artery features (curvature,
+# bifurcation/branch angles, tortuosity, diameter tapering) but
+# deliberately kept easy and reliable to navigate (no stenosis, no
+# hairpin turns, no lumens narrower than a few guidewire diameters);
+# plus four "XL" variants (see below) that reuse the same validated
+# topology at a significantly larger physical scale.
 #
 # Every phantom shares the same entry geometry so the guidewire
 # deployment code in sim/guidewire.py does not need to special-case
@@ -20,7 +22,7 @@
 #       "entry_position": point_xyz,
 #   }
 
-from sim.phantoms.engine import transform_network
+from sim.phantoms.engine import transform_network, scale_network
 
 START = (0.0, 0.0, -8.0)
 ENTRY = (0.0, 0.0, 0.0)
@@ -560,6 +562,63 @@ def phantom_multi_branch(variant=0):
 
 
 # ================================================================
+# PHANTOMS 4-7 — XL VARIANTS
+#
+# Same proven topology as phantoms 0-3 (identical branch structure,
+# identical divergence rates -- both are ratios invariant under
+# uniform scaling, so the wall-escape-bug fixes those base phantoms
+# already earned via validate_burst_input.py carry over exactly), just
+# built at a significantly larger physical scale via
+# sim.phantoms.engine.scale_network(): every waypoint/target position
+# multiplied by XL_POSITION_SCALE, vessel radii by XL_RADIUS_SCALE
+# (widened less than the position scale, so the vessel doesn't balloon
+# out of proportion).
+#
+# The base guidewire (180mm total) cannot reach an XL phantom's
+# terminal targets on its own, so each XL registry entry below also
+# sets "guidewire_scale": XL_POSITION_SCALE -- sim/scene.py reads this
+# per-phantom and stretches the BeamAdapter wire (sim/guidewire.py)
+# to match, so full insertion still reaches every branch end. Phantoms
+# 0-3 don't set this key and so keep the exact original 180mm wire.
+# ================================================================
+
+XL_POSITION_SCALE = 2.0
+XL_RADIUS_SCALE = 1.3
+
+
+def phantom_gentle_curve_xl(variant=0):
+    return scale_network(
+        phantom_gentle_curve(variant=variant),
+        position_scale=XL_POSITION_SCALE,
+        radius_scale=XL_RADIUS_SCALE,
+    )
+
+
+def phantom_bifurcation_tree_xl(variant=0):
+    return scale_network(
+        phantom_bifurcation_tree(variant=variant),
+        position_scale=XL_POSITION_SCALE,
+        radius_scale=XL_RADIUS_SCALE,
+    )
+
+
+def phantom_tortuous_scurve_xl(variant=0):
+    return scale_network(
+        phantom_tortuous_scurve(variant=variant),
+        position_scale=XL_POSITION_SCALE,
+        radius_scale=XL_RADIUS_SCALE,
+    )
+
+
+def phantom_multi_branch_xl(variant=0):
+    return scale_network(
+        phantom_multi_branch(variant=variant),
+        position_scale=XL_POSITION_SCALE,
+        radius_scale=XL_RADIUS_SCALE,
+    )
+
+
+# ================================================================
 # REGISTRY
 # ================================================================
 
@@ -616,6 +675,67 @@ PHANTOMS = [
             "real depth, not just a flat tree."
         ),
         "build": phantom_multi_branch,
+    },
+    {
+        "id": 4,
+        "key": "gentle_curve_xl",
+        "name": "Gentle Curve XL",
+        "description": (
+            f"Gentle Curve, scaled {XL_POSITION_SCALE:.0f}x larger "
+            "(same trifurcation topology, same divergence rates, "
+            "wider vessel): 5 scored targets + 4 distractors. Paired "
+            f"with a {XL_POSITION_SCALE:.0f}x longer BeamAdapter "
+            "guidewire so every branch end is still reachable."
+        ),
+        "build": phantom_gentle_curve_xl,
+        "guidewire_scale": XL_POSITION_SCALE,
+    },
+    {
+        "id": 5,
+        "key": "bifurcation_tree_xl",
+        "name": "Bifurcation Tree XL",
+        "description": (
+            f"Bifurcation Tree, scaled {XL_POSITION_SCALE:.0f}x larger "
+            "(same left/right-then-trifurcation topology, same "
+            "divergence rates, wider vessel): 5 scored targets + 5 "
+            f"distractors. Paired with a {XL_POSITION_SCALE:.0f}x "
+            "longer BeamAdapter guidewire so every branch end is "
+            "still reachable."
+        ),
+        "build": phantom_bifurcation_tree_xl,
+        "guidewire_scale": XL_POSITION_SCALE,
+    },
+    {
+        "id": 6,
+        "key": "tortuous_scurve_xl",
+        "name": "Tortuous S-Curve XL",
+        "description": (
+            f"Tortuous S-Curve, scaled {XL_POSITION_SCALE:.0f}x larger "
+            "(same S-bend-then-trifurcation topology, same divergence "
+            "rates, wider vessel): 5 scored targets + 4 distractors, "
+            "emphasizes axial rotation over a much longer trunk. "
+            f"Paired with a {XL_POSITION_SCALE:.0f}x longer "
+            "BeamAdapter guidewire so every branch end is still "
+            "reachable."
+        ),
+        "build": phantom_tortuous_scurve_xl,
+        "guidewire_scale": XL_POSITION_SCALE,
+    },
+    {
+        "id": 7,
+        "key": "multi_branch_xl",
+        "name": "Multi-Branch Distal Tree XL",
+        "description": (
+            "Multi-Branch Distal Tree, scaled "
+            f"{XL_POSITION_SCALE:.0f}x larger (same trifurcation + "
+            "double-cascade topology, same divergence rates, wider, "
+            "still-tapering vessel): 5 scored targets + 4 distractors. "
+            f"Paired with a {XL_POSITION_SCALE:.0f}x longer "
+            "BeamAdapter guidewire so every branch end is still "
+            "reachable."
+        ),
+        "build": phantom_multi_branch_xl,
+        "guidewire_scale": XL_POSITION_SCALE,
     },
 ]
 

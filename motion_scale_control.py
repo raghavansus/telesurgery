@@ -44,8 +44,10 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sim.scene import build_scene, describe_phantoms, select_phantom
+from sim.phantoms import PHANTOMS
 from input.motion_scale_device import MotionScaleDevice, DEFAULT_BAUDRATE
 from input.motion_scale_controller import MotionScaleInputController
+from input.motion_scale_log import MotionScaleLog
 
 DEFAULT_PORT = os.environ.get("MS_PORT", "/dev/tty.usbserial-0001")
 
@@ -63,9 +65,25 @@ def _attach_motion_scale_input(rootNode, port, baudrate, translation_scale, rota
 
     device = MotionScaleDevice(port=port, baudrate=baudrate)
 
+    log = None
+    if os.environ.get("MS_LOG", "1") != "0":
+        log = MotionScaleLog()
+        device.log = log
+        log.note(
+            f"phantom={rootNode.phantom_id} variant={rootNode.phantom_variant} "
+            f"port={port} baud={baudrate} "
+            f"translation_scale={translation_scale} rotation_scale={rotation_scale} "
+            f"max_insertable={rootNode.guidewire_command_controller.max_length:.1f}"
+        )
+        print(f"MOTION SCALE LOG | writing {log.path}")
+
     try:
         device.connect()
+        if log:
+            log.note(f"connected on {port}")
     except Exception as exc:
+        if log:
+            log.note(f"connect failed on {port}: {exc}")
         print(
             "MOTION SCALE DEVICE | WARNING: could not connect on "
             f"{port} ({exc}). Scene will load, but the guidewire will "
@@ -79,6 +97,7 @@ def _attach_motion_scale_input(rootNode, port, baudrate, translation_scale, rota
         device=device,
         translation_scale=translation_scale,
         rotation_scale=rotation_scale,
+        log=log,
     )
 
     rootNode.addObject(input_controller)
@@ -124,7 +143,10 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--phantom", type=int, default=0, choices=[0, 1, 2, 3])
+    parser.add_argument(
+        "--phantom", type=int, default=0,
+        choices=[entry["id"] for entry in PHANTOMS],
+    )
     parser.add_argument("--variant", type=int, default=0, choices=[0, 1, 2, 3])
     parser.add_argument("--port", type=str, default=DEFAULT_PORT)
     parser.add_argument("--baud", type=int, default=DEFAULT_BAUDRATE)

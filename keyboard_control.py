@@ -48,6 +48,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sim.scene import build_scene, describe_phantoms, select_phantom
+from sim.phantoms import PHANTOMS
 
 
 def createScene(rootNode):
@@ -68,7 +69,10 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--phantom", type=int, default=0, choices=[0, 1, 2, 3])
+    parser.add_argument(
+        "--phantom", type=int, default=0,
+        choices=[entry["id"] for entry in PHANTOMS],
+    )
     parser.add_argument("--variant", type=int, default=0, choices=[0, 1, 2, 3])
     args = parser.parse_args()
 

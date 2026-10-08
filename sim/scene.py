@@ -156,9 +156,15 @@ def build_scene(
     entry_z = network["entry_position"][2]
     deployment_origin_z = entry_z - 8.0
 
+    # XL phantoms (see sim/phantoms/networks.py) declare their own
+    # "guidewire_scale" so their longer modeled routes stay reachable;
+    # phantoms that don't set it get the unscaled, original 180mm wire.
+    guidewire_scale = phantom_info.get("guidewire_scale", 1.0)
+
     deploy_controller, total_wire_length = add_guidewire(
         rootNode,
         deployment_origin_z=deployment_origin_z,
+        length_scale=guidewire_scale,
     )
 
     # Cap insertable depth at this phantom's own longest modeled

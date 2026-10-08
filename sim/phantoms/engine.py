@@ -10,7 +10,10 @@
 # diameter along a branch; phantoms that don't need tapering just repeat
 # the same radius for every waypoint (see `uniform_path`).
 
+import hashlib
+import json
 import math
+import os
 
 
 # ================================================================
@@ -581,6 +584,36 @@ def transform_point(point, variant):
     return (sx * x, sy * y, z)
 
 
+def scale_network(network, position_scale, radius_scale=1.0):
+    """
+    Uniformly scale every path waypoint, target, and the entry position
+    by `position_scale` (and radii by `radius_scale`, default unchanged).
+    Preserves divergence rates (lateral mm per z mm) and relative branch
+    topology exactly, since those are ratios invariant under uniform
+    scaling -- this is how the XL phantoms in networks.py reuse the
+    already-validated base phantoms' proven geometry at a larger size
+    instead of authoring new 3D trees from scratch.
+    """
+
+    def scale_point(point):
+        return tuple(c * position_scale for c in point)
+
+    scaled_paths = [
+        [(scale_point(p), r * radius_scale) for (p, r) in path]
+        for path in network["paths"]
+    ]
+
+    scaled_targets = {
+        name: scale_point(pos) for name, pos in network["targets"].items()
+    }
+
+    result = dict(network)
+    result["paths"] = scaled_paths
+    result["targets"] = scaled_targets
+    result["entry_position"] = scale_point(network["entry_position"])
+    return result
+
+
 def transform_network(network, variant):
     """Apply the mirror transform to every path, target, and named
     reference point in a network dict, leaving radii untouched."""
@@ -625,12 +658,78 @@ DEFAULT_TARGET_COLORS = [
 ]
 
 
-def build_vessel_mesh(network, grid_spacing=1.75):
+MESH_CACHE_DIR = os.environ.get(
+    "PHANTOM_MESH_CACHE_DIR",
+    os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..", ".mesh_cache"
+    ),
+)
+
+
+def _mesh_cache_path(network, grid_spacing):
+    """
+    Cache key covers everything that determines the mesh: the network's
+    paths/radii, the grid spacing, and this file's own source (so any
+    change to the meshing algorithm invalidates old entries instead of
+    silently serving stale geometry).
+    """
+
+    with open(os.path.abspath(__file__), "rb") as source:
+        source_hash = hashlib.sha256(source.read()).hexdigest()
+
+    digest = hashlib.sha256()
+    digest.update(source_hash.encode())
+    digest.update(repr(grid_spacing).encode())
+    digest.update(repr(network["paths"]).encode())
+
+    return os.path.join(
+        os.path.abspath(MESH_CACHE_DIR), digest.hexdigest()[:24] + ".json"
+    )
+
+
+def build_vessel_mesh(network, grid_spacing=1.75, use_cache=True):
     """
     Pure-geometry step (no SOFA): resample paths, build segments, and run
     marching tetrahedra. Returns (vertices, triangles). Exists as its own
     function so phantom geometry can be sanity-checked without SOFA.
+
+    Marching tetrahedra in pure Python is slow for large phantoms (~11
+    minutes for the XL ones), so the result is cached on disk under
+    MESH_CACHE_DIR; only the first build of a given phantom pays that
+    cost. Pass use_cache=False to force a rebuild.
     """
+
+    cache_path = _mesh_cache_path(network, grid_spacing) if use_cache else None
+
+    if cache_path and os.path.exists(cache_path):
+        try:
+            with open(cache_path) as f:
+                cached = json.load(f)
+            print(
+                "Phantom mesh loaded from cache | "
+                f"vertices={len(cached['vertices'])} | "
+                f"triangles={len(cached['triangles'])}"
+            )
+            return cached["vertices"], cached["triangles"]
+        except (OSError, ValueError, KeyError):
+            print("Phantom mesh cache unreadable; rebuilding.")
+
+    vertices, triangles = _build_vessel_mesh_uncached(network, grid_spacing)
+
+    if cache_path:
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            tmp_path = f"{cache_path}.{os.getpid()}.tmp"
+            with open(tmp_path, "w") as f:
+                json.dump({"vertices": vertices, "triangles": triangles}, f)
+            os.replace(tmp_path, cache_path)
+        except OSError as exc:
+            print(f"Could not write phantom mesh cache ({exc}); continuing.")
+
+    return vertices, triangles
+
+
+def _build_vessel_mesh_uncached(network, grid_spacing):
 
     sampled_paths = [
         sample_polyline(path, spacing=2.0) for path in network["paths"]

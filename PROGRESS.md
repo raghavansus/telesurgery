@@ -1,12 +1,13 @@
 # PROGRESS.md — SOFA/BeamAdapter Guidewire Telesurgery Scaling Project
 
 ## Objective
-Stable SOFA + BeamAdapter endovascular guidewire simulation with FOUR
-purpose-designed, ImageCAS-informed vascular phantoms, controllable via
-two shared-simulation entry points: `keyboard_control.py` (dev/debug)
-and `motion_scale_control.py` (physical Motion Scaling device).
+Stable SOFA + BeamAdapter endovascular guidewire simulation with EIGHT
+purpose-designed, ImageCAS-informed vascular phantoms (four original +
+four larger "XL" variants), controllable via two shared-simulation
+entry points: `keyboard_control.py` (dev/debug) and
+`motion_scale_control.py` (physical Motion Scaling device).
 
-## Status: user-confirmed working via live interactive testing ("That works wonderfully!"). Committing this checkpoint now.
+## Status: original 4 phantoms user-confirmed working via live interactive testing ("That works wonderfully!"). New 4 XL phantoms (this session) pass the full existing automated validation suite (32/32 scene combos, 8/8 burst-input stress runs, entry-point + protocol tests); not yet live-tested interactively by the user.
 
 ## Environment
 - Local SOFA build at `/Users/Raghavan/Documents/SOFA`. Run
@@ -31,11 +32,15 @@ and `motion_scale_control.py` (physical Motion Scaling device).
 - `sim/phantoms/engine.py` — SOFA-free marching-tetrahedra mesh
   generator + `compute_longest_route_length(network)` (caps insertion
   depth per phantom) + `transform_network()` (mirror variants).
-- `sim/phantoms/networks.py` — the FOUR phantoms + registry.
+- `sim/phantoms/networks.py` — EIGHT phantoms (0-3 original, 4-7 XL) +
+  registry. XL phantoms are generated from the originals via
+  `engine.scale_network()`, not authored freehand (see below).
 - `sim/guidewire.py`, `sim/scene.py`, `guidewire_controller.py`,
   `input/*`, `keyboard_control.py`, `motion_scale_control.py` —
   structure unchanged from the original refactor; physics/collision
-  tuning and phantom geometry both updated this session (see below).
+  tuning and phantom geometry both updated in earlier sessions (see
+  below); `sim/guidewire.py` gained a per-phantom `length_scale`
+  parameter this session (see below).
 
 ## This session: three rounds of real bugs found via live user testing, all fixed
 User ran the GUI directly and reported issues across three rounds;
@@ -84,51 +89,117 @@ each was root-caused and fixed, not just patched around:
    to keep divergence rate ≤0.5 everywhere, matching phantom 1's
    pacing. Re-ran `validate_burst_input.py` — clean.
 
+## This session (2026-09-30): 4 XL phantoms, navigable end-to-end
+User asked for 4 more phantoms, "significantly larger" than the
+current four, but still fully navigable (a user must be able to
+insert all the way to any branch's terminal target).
+
+**Key constraint identified before writing any code**: the BeamAdapter
+guidewire is a fixed physical length (180mm total, `sim/guidewire.py`)
+shared by all phantoms. The original 4 phantoms' longest routes
+(130-159mm) fit comfortably under that. A "significantly larger"
+phantom's longest route would exceed 180mm, making full traversal
+impossible unless the guidewire is lengthened too.
+
+**Design chosen** (lower-risk than authoring new 3D vessel trees by
+hand):
+- Added `sim/phantoms/engine.py::scale_network()` — uniformly scales
+  every waypoint/target/entry position by a position factor (and
+  radius by a smaller factor). Phantoms 4-7 are literally phantoms 0-3
+  run through this at `XL_POSITION_SCALE=2.0`, `XL_RADIUS_SCALE=1.3`.
+  This reuses the exact already-validated topology and divergence
+  rates (both are ratios, invariant under uniform scaling) that took
+  three rounds of bug-fixing to get right for 0-3 — near-zero risk of
+  reintroducing the wall-escape bug in the new phantoms.
+- Added a `length_scale` parameter to `sim/guidewire.py::add_guidewire()`
+  (default 1.0, reproduces the original wire byte-for-byte — confirmed
+  in test output: `beams=184 length_scale=1.0` for phantoms 0-3
+  unchanged). `sim/scene.py::build_scene()` reads a per-phantom
+  `"guidewire_scale"` key from the registry entry (absent = 1.0) and
+  passes it through. Phantoms 4-7 set `"guidewire_scale": 2.0` → a
+  360mm wire, matching the geometry scale so the reach-vs-route-length
+  ratio that was already tuned for 0-3 carries over exactly.
+- `keyboard_control.py` / `motion_scale_control.py` argparse `choices`
+  now derive from the `PHANTOMS` registry instead of a hardcoded
+  `[0,1,2,3]`, so no per-entry-point edits are needed if phantoms are
+  added again later.
+
+**Resulting longest routes / margins** (guidewire total − longest
+route, want comfortably > 0, comparable to originals' 21-50mm):
+phantom 4 (Gentle Curve XL) 296.6mm/63.4mm margin, phantom 5
+(Bifurcation Tree XL) 306.4mm/53.6mm, phantom 6 (Tortuous S-Curve XL)
+317.7mm/42.3mm, phantom 7 (Multi-Branch XL) 260.5mm/99.5mm.
+
+## Also this session: mesh cache, device log, two hardware-path fixes
+- **Mesh cache** (`sim/phantoms/engine.py::build_vessel_mesh`): pure-Python
+  marching tetrahedra takes ~11-14 min for the XL phantoms (vs ~1 min for
+  0-3). Meshes are now cached as JSON in `.mesh_cache/` (gitignored), keyed
+  on the network, grid spacing, and a hash of `engine.py`. Only the first
+  launch of a given phantom+variant pays the cost; `use_cache=False` forces
+  a rebuild.
+- **Device log** (`input/motion_scale_log.py`): `motion_scale_control.py`
+  writes a crash-safe, line-flushed CSV to `logs/` (gitignored): every raw
+  serial line, bad lines, homing, and per-step targets vs. commanded xtip.
+  `MS_LOG=0` disables it.
+- **Homing bug fixed** (`MotionScaleInputController`): it used to home at
+  step 1, before any reading arrived, so the first real reading (device
+  reports relative to its own power-on zero) looked like a huge
+  displacement and slammed the wire to full insertion. It now waits for
+  the first real reading.
+- **BeamAdapter segfault workaround**: runSofa crashed with SIGSEGV in
+  `InterventionalRadiologyController::applyInterventionalRadiologyController`
+  (step 3: if no previous node satisfies `prev + threshold > new`, the
+  search loop ends at `prev_xId == size()` and indexes
+  `m_nodeCurvAbs`/`m_idInstrumentCurvAbsTable` one past the end). It is
+  triggered when xtip advances by ~`d_threshold` (0.01 mm), which is exactly
+  the device's quantum; whether a given step trips it depends on float
+  rounding. Reproduced deterministically by replaying a logged run in
+  `runSofa -g batch` (no hardware/GUI needed); not caused by vessel
+  collision, `wire_optimization`, rotation, command speed, or the XL
+  phantoms (an older crash report predates them). Workaround: the
+  controller only sends insertion changes >= `MIN_INSERTION_STEP_MM`
+  (0.05 mm), otherwise no change. The replay that crashed every time now
+  completes. Not yet re-confirmed on the physical device.
+
 ## Testing status
-- `tests/validate_burst_input.py` — **PASSED for all 4 phantoms**
-  against the final geometry (trifurcations + depth + softened
-  divergence). This is the load-bearing regression test for the
-  escape bug; run it first after any future geometry change.
-- `tests/validate_scene.py` (all 4 phantoms × all 4 mirror variants) —
-  was re-running at session end; first 2/16 combos (phantom 0,
-  variant 0-1) passed before this checkpoint was written. **Confirm
-  it finished clean before trusting mirror variants 1-3** (variant=0,
-  what both entry points default to, is already covered by the burst
-  test above).
+- `tests/validate_burst_input.py` — **PASSED for all 8 phantoms**
+  (0-7) against the current geometry, including the 4 new XL phantoms.
+  This is the load-bearing regression test for the escape bug; run it
+  first after any future geometry change. No wall-escapes at any
+  scale.
+- `tests/validate_scene.py` — **PASSED for all 32 combos** (8 phantoms
+  × 4 mirror variants). No NaN/Inf, insertion and rotation both work,
+  tip stays inside the vessel, on every combo including XL variants
+  1-3 (mirror transform and scale transform compose correctly since
+  both are linear/diagonal and commute).
 - `tests/validate_entry_points.py`, `tests/test_motion_scale_protocol.py`
-  — last known PASS (before the trifurcation/depth redesign); not yet
-  re-run against tonight's final geometry. Should still pass (they
-  don't depend on specific phantom coordinates) but not yet confirmed.
-- **User directly confirmed** the GUI, controls, physics containment,
-  and difficulty all work correctly via live interactive testing
-  (`runSofa -l SofaPython3 -g imgui keyboard_control.py --argv
-  --phantom=2 --variant=0` was the last phantom tried: "That works
-  wonderfully!").
+  — **PASSED**, re-run against the `sim/guidewire.py` /
+  `sim/scene.py` changes from this session.
+- **User directly confirmed** phantoms 0 and 2 work correctly via live
+  interactive testing in an earlier session ("That works
+  wonderfully!"). The new XL phantoms (4-7) are validated only by the
+  automated suite above — **not yet interactively tried by the user**.
 - Physical Motion Scaling hardware: still not attached, still not
   validated against real hardware.
 
 ## Work remaining
-1. Confirm `tests/validate_scene.py`'s full 16-combo run finished
-   clean (was still running when this checkpoint was written).
-2. Re-run `tests/validate_entry_points.py` and
-   `tests/test_motion_scale_protocol.py` for full regression coverage
-   against the final phantom geometry.
-3. Optionally: user may want to try phantoms 0, 1, 3 interactively too
-   (only 0 and 2 were live-tested this session).
-4. Physical Motion Scaling hardware: still needs a real device to
+1. User should try at least one XL phantom interactively (e.g.
+   `scripts/launch_keyboard_control.sh --phantom=5 --variant=0`) to
+   confirm it feels right at the larger scale — automated tests catch
+   wall-escapes/NaN but not "does this feel too easy/hard/slow to
+   traverse."
+2. Optionally: user may want to try phantoms 1, 3 (the non-XL ones not
+   yet live-tested) and the remaining XL phantoms (4, 6, 7) too.
+3. Physical Motion Scaling hardware: still needs a real device to
    validate sign/scale/feel.
-5. Commit + push this checkpoint (in progress as this file is written).
+4. Not committed — user has not asked for a commit this session.
 
 ## Current blockers
-None. Waiting on item 1 (background test) before the commit, then
-committing regardless of items 2-4 since those are non-blocking
-follow-ups documented above.
+None.
 
 ## Exact next action
-Check `tests/validate_scene.py`'s final output
-(`/private/tmp/claude-501/.../tasks/bshj4zc4m.output` — path is
-session-scratchpad-specific and won't exist in a future session; if
-resuming cold, just re-run the test). If clean, commit and push
-immediately — the user has already confirmed this works live. If it
-found something in a mirror variant (1-3), that's lower priority than
-what's already confirmed working (variant=0), but still worth a look.
+Nothing blocking. If resuming cold: the 4 XL phantoms (ids 4-7) and
+the `length_scale` guidewire parameter are implemented and pass the
+full automated suite (see Testing status above); next natural step is
+an interactive spot-check of at least one XL phantom, then commit if
+the user asks.
