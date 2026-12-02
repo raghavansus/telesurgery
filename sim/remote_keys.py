@@ -6,8 +6,8 @@
 # keyboard to this port, which works even when SOFA's own window delivers no
 # key events. Polled once per physics step, no threads.
 #
-# Presses are dropped while a backlog of unapplied motion is already queued, so
-# holding a key on a slow scene cannot run the wire far past where it was let go.
+# Browser taps are queued briefly; hold repeats are coalesced, never queued.
+# Legacy unstamped presses are limited by the command controller's backlog.
 
 import json
 import os
@@ -20,6 +20,7 @@ import Sofa
 KEYS = "daeq"
 DEFAULT_PORT = 5558
 MAX_BACKLOG_STEPS = 10     # queued presses beyond this are ignored
+MAX_QUEUED_TAPS = 10       # per axis; excess new taps are dropped
 REPEAT_MAX_AGE_S = 0.22
 TAP_MAX_AGE_S = 1.5
 
@@ -55,6 +56,8 @@ class RemoteKeyController(Sofa.Core.Controller):
         self.presses = 0
         self.dropped = 0
         self.manual_poll = False
+        self._taps = {"translation": [], "rotation": []}
+        self._latest_live_at = dict.fromkeys(self._taps, float("-inf"))
 
         self._socket = _shared_socket(port)
 
@@ -69,7 +72,10 @@ class RemoteKeyController(Sofa.Core.Controller):
             self.poll()
 
     def poll(self):
-        live = {}
+        now = time.monotonic()
+        for taps in self._taps.values():
+            taps[:] = [(sent_at, key) for sent_at, key in taps if now - sent_at <= TAP_MAX_AGE_S]
+        repeats = {}
         while True:
             try:
                 data, _ = self._socket.recvfrom(256)
@@ -85,24 +91,47 @@ class RemoteKeyController(Sofa.Core.Controller):
             if key not in KEYS or len(key) != 1:
                 continue
             if "sent_at" in message:
-                age_limit = TAP_MAX_AGE_S if message.get("tap") is True else REPEAT_MAX_AGE_S
+                tap = message.get("tap") is True
+                age_limit = TAP_MAX_AGE_S if tap else REPEAT_MAX_AGE_S
                 sent_at = message["sent_at"]
                 if not isinstance(sent_at, (int, float)) or not 0 <= time.monotonic() - sent_at <= age_limit:
                     continue
                 axis = "translation" if key in "da" else "rotation"
-                if axis not in live or sent_at >= live[axis][0]:
-                    live[axis] = sent_at, key
+                if tap:
+                    self._latest_live_at[axis] = max(self._latest_live_at[axis], sent_at)
+                    taps = self._taps[axis]
+                    if len(taps) < MAX_QUEUED_TAPS:
+                        taps.append((sent_at, key))
+                    else:
+                        self.dropped += 1
+                elif axis not in repeats or sent_at >= repeats[axis][0]:
+                    repeats[axis] = sent_at, key
                 continue
             if self._backlog_full(key):
                 self.dropped += 1
                 continue
             self.presses += 1
             self.command_controller.onKeypressedEvent({"key": key})
-        for axis, (_, key) in live.items():
-            # Live browser input never builds or plays through a repeat queue.
-            if not getattr(self.command_controller, f"_pending_{axis}"):
-                self.presses += 1
-                self.command_controller.onKeypressedEvent({"key": key})
+        for axis, taps in self._taps.items():
+            repeat = repeats.get(axis)
+            # Remember newer input even on busy axes, so an older, delayed
+            # repeat cannot undo a direction change on a later poll.
+            if repeat and repeat[0] > self._latest_live_at[axis]:
+                self._latest_live_at[axis] = repeat[0]
+            else:
+                repeat = None
+            if getattr(self.command_controller, f"_pending_{axis}"):
+                continue
+            # One tap at a time: opposite taps must not cancel in the shared
+            # motion accumulator. A repeat never carries over to another poll.
+            if taps:
+                _, key = taps.pop(0)
+            elif repeat:
+                _, key = repeat
+            else:
+                continue
+            self.presses += 1
+            self.command_controller.onKeypressedEvent({"key": key})
 
 
 def maybe_attach(rootNode):

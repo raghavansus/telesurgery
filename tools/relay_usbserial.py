@@ -3,6 +3,7 @@
 import argparse
 import os
 import select
+import signal
 import stat
 import subprocess
 import sys
@@ -10,8 +11,47 @@ import termios
 import tty
 
 WORKER = r'''
-import fcntl, os, pty, stat, sys, tty
+import fcntl, os, pty, select, stat, sys, tty
 from pathlib import Path
+
+MAX_LINE = 512  # The firmware sends short newline-terminated absolute readings.
+
+def write_ready(master, suffix, latest):
+    # Never replace a partially written line. A whole unsent sample, on the
+    # other hand, can be superseded by the next absolute reading.
+    try:
+        if suffix:
+            suffix = suffix[os.write(master, suffix):]
+        if not suffix and latest:
+            suffix, latest = latest[os.write(master, latest):], b''
+    except BlockingIOError:
+        pass
+    return suffix, latest
+
+def forward(master):
+    os.set_blocking(master, False)
+    fragment = b''
+    suffix = latest = b''
+    while True:
+        readable, writable, _ = select.select([0], [master] if suffix or latest else [], [])
+        if writable:
+            suffix, latest = write_ready(master, suffix, latest)
+        if not readable:
+            continue
+        chunk = os.read(0, 4096)
+        if not chunk:
+            return  # Never wait for a PTY reader on EOF.
+        parts = chunk.split(b'\n')
+        for part in parts[:-1]:
+            if fragment is not None and len(fragment) + len(part) < MAX_LINE:
+                latest = fragment + part + b'\n'
+                if not suffix:
+                    suffix, latest = write_ready(master, suffix, latest)
+            fragment = b''
+        if fragment is not None:
+            fragment += parts[-1]
+            if len(fragment) >= MAX_LINE:
+                fragment = None  # Ignore an oversized line through its next newline.
 
 def run(link):
     # Keep all operations relative to the same, verified directory inode.
@@ -42,9 +82,7 @@ def run(link):
                 created = os.stat(link.name, dir_fd=parent, follow_symlinks=False)
                 try:
                     print(f'Controller relay connected: {link} -> {name}', flush=True)
-                    while chunk := os.read(0, 4096):
-                        while chunk:
-                            chunk = chunk[os.write(master, chunk):]
+                    forward(master)
                 finally:
                     try:
                         current = os.stat(link.name, dir_fd=parent, follow_symlinks=False)
@@ -64,6 +102,25 @@ run(Path(sys.argv[1]))
 '''
 
 
+def stop_worker(worker):
+    # Unbuffered stdin makes close an EOF, not a potentially blocking flush.
+    worker.stdin.close()
+    try:
+        return worker.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        print('Relay worker did not exit on EOF; terminating the local worker process', file=sys.stderr)
+        worker.terminate()
+    try:
+        return worker.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        worker.kill()
+    try:
+        return worker.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        print('Relay worker did not exit after kill', file=sys.stderr)
+        return 1
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('container', help='Docker container name or ID')
@@ -75,6 +132,14 @@ def main():
     args = p.parse_args()
     if not stat.S_ISCHR(os.stat(args.serial_port).st_mode):
         p.error('serial port must be a character device')
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
     fd = os.open(args.serial_port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     original = None
     try:
@@ -87,26 +152,31 @@ def main():
         termios.tcsetattr(fd, termios.TCSANOW, attrs)
         command = ([sys.executable] if args.direct_test_target else
                    ['docker', 'exec', '-i', '--user', args.container_user, '--', args.container, 'python3'])
-        with subprocess.Popen(command + ['-u', '-c', WORKER, args.direct_test_target or args.target], stdin=subprocess.PIPE) as worker:
-            try:
-                while worker.poll() is None:
-                    if not select.select([fd], [], [], 0.5)[0]:
-                        continue
-                    try:
-                        chunk = os.read(fd, 4096)
-                    except BlockingIOError:
-                        continue
-                    if not chunk:
-                        raise OSError('serial device disconnected')
-                    worker.stdin.write(chunk)
-                    worker.stdin.flush()
-            except KeyboardInterrupt:
-                pass
-            finally:
-                worker.stdin.close()
-            status = worker.wait()
-            if status != 0:
-                raise SystemExit(status)
+        worker = subprocess.Popen(command + ['-u', '-c', WORKER, args.direct_test_target or args.target],
+                                  stdin=subprocess.PIPE, bufsize=0, start_new_session=True)
+        try:
+            pipe = worker.stdin.fileno()
+            os.set_blocking(pipe, False)
+            pending = b''
+            while not stopping and worker.poll() is None:
+                # Preserve the byte stream to the worker (which handles whole-line
+                # drops), while keeping a stalled Docker pipe interruptible.
+                readable, writable, _ = select.select([] if pending else [fd], [pipe] if pending else [], [], 0.2)
+                try:
+                    if writable:
+                        pending = pending[os.write(pipe, pending):]
+                    elif readable:
+                        pending = os.read(fd, 4096)
+                        if not pending:
+                            raise OSError('serial device disconnected')
+                except BlockingIOError:
+                    continue
+                except BrokenPipeError:
+                    break  # Report the worker's exit status instead.
+        finally:
+            status = stop_worker(worker)
+        if status != 0:
+            raise SystemExit(status if status > 0 else 128 - status)
     finally:
         if original is not None:
             try:

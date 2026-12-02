@@ -43,7 +43,10 @@ class SerialRelayTest(unittest.TestCase):
 
     def stop(self, proc, target):
         proc.send_signal(signal.SIGINT)
-        _, stderr = proc.communicate(timeout=TIMEOUT)
+        try:
+            _, stderr = proc.communicate(timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self.fail('relay did not shut down on SIGINT')
         self.assertEqual(proc.returncode, 0, stderr)
         self.assertFalse(os.path.lexists(target))
 
@@ -78,6 +81,7 @@ class SerialRelayTest(unittest.TestCase):
                 fd = os.open(target, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
                 try:
                     os.write(master, b'1.5,2')
+                    self.assertFalse(select.select([fd], [], [], 0.1)[0], 'incomplete reading escaped')
                     os.write(master, b'.0\r\n-3,4\n')
                     self.assertEqual(self.read_until(fd, b'-3,4\n'), b'1.5,2.0\r\n-3,4\n')
                 finally:
@@ -122,7 +126,7 @@ class SerialRelayTest(unittest.TestCase):
                     marker = b'-999.01,0\r\n'
                     self.assertEqual(self.feed(master, marker), 0)
                     data.extend(self.read_until(fd, marker))
-                    received = data.splitlines(keepends=True)
+                    received = bytes(data).splitlines(keepends=True)
                     self.assertEqual(received[-1], marker)
                     self.assertGreater(len(received), 1)
                     self.assertLess(len(received), len(lines))  # The PTY really saturated.

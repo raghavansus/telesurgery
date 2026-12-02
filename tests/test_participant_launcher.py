@@ -59,8 +59,12 @@ class ParticipantLauncherTests(unittest.TestCase):
             try:
                 stdout, stderr = proc.communicate(timeout=5)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.communicate()
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.communicate()
                 raise
             return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
 
@@ -98,6 +102,7 @@ class ParticipantLauncherTests(unittest.TestCase):
     def test_display_failure_stops_running_simulation(self):
         self.sim.write_text(
             '#!/bin/sh\nprintf "%s\\n" "$$" > "$SIM_MARKER"\n'
+            'while [ ! -s "$DISPLAY_PID" ]; do sleep 1; done\n'
             'read -r display_pid < "$DISPLAY_PID"\n'
             'kill -TERM "$display_pid" || exit 99\n'
             'exec sleep 30\n'
