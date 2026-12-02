@@ -88,6 +88,7 @@ def _attach_motion_scale_input(rootNode, port, baudrate, translation_scale, rota
         device.log = log
         log.note(
             f"phantom={rootNode.phantom_id} variant={rootNode.phantom_variant} "
+            f"study_track={getattr(rootNode, 'study_track', None) or '-'} "
             f"port={port} baud={baudrate} "
             f"translation_scale={translation_scale} rotation_scale={rotation_scale} "
             f"max_insertable={rootNode.guidewire_command_controller.max_length:.1f}"
@@ -130,7 +131,8 @@ def createScene(rootNode):
 
     phantom_id, variant = select_phantom(sys.argv[1:])
 
-    build_scene(rootNode, phantom_id=phantom_id, variant=variant)
+    build_scene(rootNode, phantom_id=phantom_id, variant=variant,
+                study_track=os.environ.get("STUDY_TRACK") or None)
 
     port = os.environ.get("MS_PORT", DEFAULT_PORT)
     baudrate = int(os.environ.get("MS_BAUD", DEFAULT_BAUDRATE))

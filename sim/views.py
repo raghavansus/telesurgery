@@ -28,6 +28,8 @@ import os
 import tempfile
 import time
 
+from sim.study_tracks import get_study_track
+
 # Active participant views, in display order (top above front, sharing the insertion
 # axis horizontally). "isometric" is defined below but switched off for now: add it
 # back to VIEW_NAMES (and a panel to tools/participant.html) to re-enable it.
@@ -122,25 +124,34 @@ def _round_point(p, digits=2):
     return [round(float(c), digits) for c in p]
 
 
-def build_scene_description(network, phantom_id, phantom_name, variant, wire_radius):
+def build_scene_description(network, phantom_id, phantom_name, variant, wire_radius, *, study_track=None):
     """Everything the participant page needs to draw the static scene, as plain
     JSON-able data. The vessel is described by the same centerline paths the
     mesh was generated from (with per-waypoint radius)."""
 
+    track = get_study_track(study_track) if study_track is not None else None
+    if track and (phantom_id != track.phantom or variant != 0):
+        raise ValueError("Study detectors require their canonical, unmirrored physics anatomy")
+    phantom = {"id": phantom_id, "name": phantom_name, "variant": variant}
+    if track:
+        phantom["track"] = study_track
     views = {}
     for name in VIEW_NAMES:
         b = view_basis(name)
+        reverse = track and ((name == "front" and track.mirror_x) or
+                             (name == "top" and track.mirror_y))
+        sign = -1 if reverse else 1
         views[name] = {
             "title": VIEW_TITLES[name],
             "right": list(b["right"]),
-            "up": list(b["up"]),
-            "forward": list(b["forward"]),
+            "up": [sign * axis for axis in b["up"]],
+            "forward": [sign * axis for axis in b["forward"]],
         }
 
     return {
         "version": time.time_ns(),
         "units": "mm",
-        "phantom": {"id": phantom_id, "name": phantom_name, "variant": variant},
+        "phantom": phantom,
         "views": views,
         "paths": [
             [_round_point(p) + [round(float(r), 3)] for (p, r) in path]

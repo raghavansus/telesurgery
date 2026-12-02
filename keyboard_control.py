@@ -56,7 +56,8 @@ def createScene(rootNode):
 
     phantom_id, variant = select_phantom(sys.argv[1:])
 
-    build_scene(rootNode, phantom_id=phantom_id, variant=variant)
+    build_scene(rootNode, phantom_id=phantom_id, variant=variant,
+                study_track=os.environ.get("STUDY_TRACK") or None)
 
     if os.environ.get("KEY_DEBUG") == "1":
         from sim.key_debug import KeyEventLogger

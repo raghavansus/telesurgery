@@ -42,6 +42,7 @@ class SceneStreamController(Sofa.Core.Controller):
         wire_dofs,
         deploy_controller,
         wire_radius,
+        study_track=None,
         **kwargs
     ):
         super().__init__(**kwargs)
@@ -50,7 +51,8 @@ class SceneStreamController(Sofa.Core.Controller):
         self.deploy_controller = deploy_controller
 
         self.scene = build_scene_description(
-            network, phantom_id, phantom_name, variant, wire_radius
+            network, phantom_id, phantom_name, variant, wire_radius,
+            study_track=study_track,
         )
         self.version = self.scene["version"]
         self.scene_path = scene_file_path()

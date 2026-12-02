@@ -21,6 +21,7 @@ from sim.phantoms.engine import (
     compute_longest_route_length,
 )
 from sim.guidewire import add_guidewire
+from sim.study_tracks import get_study_track
 
 DEFAULT_PHANTOM_ID = 0
 DEFAULT_VARIANT = 0
@@ -171,6 +172,8 @@ def build_scene(
     grid_spacing=DEFAULT_GRID_SPACING,
     translation_step=0.5,
     rotation_step_degrees=2.0,
+    *,
+    study_track=None,
 ):
     """
     Build the complete, shared SOFA scene: plugins/collision/camera,
@@ -182,6 +185,10 @@ def build_scene(
     rootNode.guidewire_command_controller.apply_command(...) afterward.
     """
 
+    if study_track is not None:
+        # Mirror the detector coordinates, not the chiral BeamAdapter wire or
+        # the vessel. Every presentation in a family shares one physics scene.
+        phantom_id, variant = get_study_track(study_track).phantom, 0
     configure_root(rootNode)
 
     phantom_info = get_phantom_info(phantom_id)
@@ -257,6 +264,7 @@ def build_scene(
             wire_dofs=rootNode.Guidewire.DOFs,
             deploy_controller=deploy_controller,
             wire_radius=SHAFT_RADIUS,
+            study_track=study_track,
         )
         rootNode.addObject(scene_stream)
         rootNode.scene_stream = scene_stream
@@ -265,11 +273,13 @@ def build_scene(
     rootNode.guidewire_command_controller = command_controller
     rootNode.phantom_id = phantom_id
     rootNode.phantom_variant = variant
+    rootNode.study_track = study_track
 
+    track_label = f"study_track={study_track} | " if study_track else ""
     print(
         "SCENE | "
         f"phantom={phantom_id} ({phantom_info['name']}) | "
-        f"variant={variant} | "
+        f"variant={variant} | {track_label}"
         f"targets={list(network['targets'].keys())} | "
         f"longest route={longest_route:.1f}mm | "
         f"max insertable={max_insertable_length:.1f}mm "

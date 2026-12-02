@@ -22,7 +22,9 @@
 #       "entry_position": point_xyz,
 #   }
 
-from sim.phantoms.engine import transform_network, scale_network
+import math
+
+from sim.phantoms.engine import transform_network, scale_network, target_before_end
 
 START = (0.0, 0.0, -8.0)
 ENTRY = (0.0, 0.0, 0.0)
@@ -430,7 +432,7 @@ def phantom_tortuous_scurve(variant=0):
 # staying far above any stenosis threshold.
 # ================================================================
 
-def phantom_multi_branch(variant=0):
+def phantom_multi_branch(variant=0, *, study_layout=False):
 
     trunk = [
         (START, 4.5),
@@ -515,11 +517,14 @@ def phantom_multi_branch(variant=0):
 
     middle = [
         (branch_point_1, 3.7),
-        ((0.0, 2.0, 60.0), 3.3),
-        ((0.0, 3.0, 80.0), 2.9),
+        ((1.5 if study_layout else 0.0, 2.0, 60.0), 3.3),
+        ((3.5 if study_layout else 0.0, 3.0, 80.0), 2.9),
     ]
 
-    g5_mid, g5_end = (0.0, 4.0, 94.0), (0.0, 5.0, 104.0)
+    # Offset the middle arm in the study family so the symmetric wings
+    # don't make two of the front-view presentations identical.
+    g5_mid = (5.5 if study_layout else 0.0, 4.0, 94.0)
+    g5_end = (7.0 if study_layout else 0.0, 5.0, 104.0)
 
     def p(*pts_and_radii):
         return list(pts_and_radii)
@@ -621,6 +626,48 @@ def phantom_multi_branch_xl(variant=0):
 # ================================================================
 # REGISTRY
 # ================================================================
+
+def phantom_study_distal(variant=0):
+    return {**phantom_multi_branch(variant, study_layout=True), "closed_surface": True}
+
+
+def phantom_study_forked(variant=0):
+    """Fork at every former scored point, continuing to a new distal goal."""
+    base = phantom_study_distal()
+    paths = list(base["paths"])
+    targets = {}
+    for name, junction in base["targets"].items():
+        index = min(range(len(paths)), key=lambda i: math.dist(paths[i][-1][0], junction))
+        trunk = paths[index]
+        previous, previous_radius = trunk[-2]
+        end, end_radius = trunk[-1]
+        assert math.isclose(math.dist(junction, end), 5.0)
+        at = math.dist(previous, junction) / math.dist(previous, end)
+        radius = previous_radius + at * (end_radius - previous_radius)
+        paths[index] = trunk[:-1] + [(junction, radius)]
+
+        dx, dy, dz = (b - a for a, b in zip(previous, end))
+        # These two inner goal arms approach a neighboring distractor at
+        # their old ends. Bias their extensions inward and away in depth.
+        drift = 1 if name == "G2" else -1 if name == "G4" else 0
+        dx += 0.45 * drift * dz
+        dy -= 0.35 * drift * dz
+        lateral = math.hypot(dx, dy)
+        nx, ny = ((0.0, float(drift)) if drift else
+                  (-dy / lateral, dx / lateral) if lateral else (1.0, 0.0))
+
+        def point(depth, offset):
+            return (junction[0] + dx / dz * depth + nx * offset,
+                    junction[1] + dy / dz * depth + ny * offset,
+                    junction[2] + depth)
+
+        short = [(junction, radius), (point(7, -2.0), 2.05), (point(14, -5.6), 1.9)]
+        long = [(junction, radius), (point(7, 2.0), 2.15), (point(14, 5.6), 2.0),
+                (point(27, 9.7), 1.9)]
+        paths.extend((short, long))
+        targets[name] = target_before_end(long[-2][0], long[-1][0], 5.0)
+    return transform_network({**base, "paths": paths, "targets": targets}, variant)
+
 
 PHANTOMS = [
     {
@@ -736,6 +783,20 @@ PHANTOMS = [
         ),
         "build": phantom_multi_branch_xl,
         "guidewire_scale": XL_POSITION_SCALE,
+    },
+    {
+        "id": 8,
+        "key": "study_distal",
+        "name": "Study Distal Tree",
+        "description": "Phantom 3-style distal tree with five scored branches and an offset middle arm.",
+        "build": phantom_study_distal,
+    },
+    {
+        "id": 9,
+        "key": "study_forked",
+        "name": "Study Forked Distal Tree",
+        "description": "Five added forks at the original goals; each longer arm ends near a new goal.",
+        "build": phantom_study_forked,
     },
 ]
 

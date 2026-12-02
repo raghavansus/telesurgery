@@ -233,11 +233,36 @@ def interpolate_isosurface(p1, p2, value1, value2):
     return lerp(p1, p2, t)
 
 
-def _sample_grid(np, axes, segments):
-    """Same distance/radius arithmetic as vessel_field, vectorized over a grid."""
-    x, y, z = axes[0][:, None, None], axes[1][None, :, None], axes[2][None, None, :]
+def _sample_grid(np, axes, segments, *, grid_spacing=None):
+    """Sample the implicit field, optionally only where a cube can cross zero."""
+    band = None
+    if grid_spacing is not None:
+        # Segment distance is 1-Lipschitz; the interpolated radius adds at
+        # most its slope. Their minimum has the largest of these bounds.
+        # All corners of a crossing cube are within one diagonal of an
+        # inside corner, so values above this band cannot affect the mesh.
+        slope = 0.0
+        for a, ra, b, rb in segments:
+            length = math.dist(a, b)
+            if length >= 1e-6:
+                slope = max(slope, abs(rb - ra) / length)
+        band = math.sqrt(3.0) * grid_spacing * (1.0 + slope) + 1e-9
     values = np.full(tuple(map(len, axes)), np.inf)
-    for (ax, ay, az), ra, (bx, by, bz), rb in segments:
+    for a, ra, b, rb in segments:
+        ax, ay, az = a
+        bx, by, bz = b
+        if band is None:
+            spans = (slice(None),) * 3
+        else:
+            # If this segment contributes anywhere in the band, the point
+            # must be within its bounding box padded by radius plus band.
+            pad = max(ra, rb) + band
+            spans = tuple(slice(axis.searchsorted(min(start, end) - pad),
+                                axis.searchsorted(max(start, end) + pad, side="right"))
+                          for axis, start, end in zip(axes, a, b))
+        xs, ys, zs = (axis[span] for axis, span in zip(axes, spans))
+        x, y, z = xs[:, None, None], ys[None, :, None], zs[None, None, :]
+        local = values[spans]
         dx, dy, dz = bx - ax, by - ay, bz - az
         squared = dx * dx + dy * dy + dz * dz
         if squared < 1e-12:
@@ -246,11 +271,12 @@ def _sample_grid(np, axes, segments):
             t = np.clip(((x - ax) * dx + (y - ay) * dy + (z - az) * dz) / squared, 0, 1)
         px, py, pz = x - (ax + t * dx), y - (ay + t * dy), z - (az + t * dz)
         signed = np.sqrt(px * px + py * py + pz * pz) - (ra + (rb - ra) * t)
-        np.minimum(values, signed, out=values)
+        np.minimum(local, signed, out=local)
     return values
 
 
-def marching_tetrahedra(segments, max_radius, grid_spacing=1.75, *, accelerated=None):
+def marching_tetrahedra(segments, max_radius, grid_spacing=1.75, *, accelerated=None,
+                        closed_surface=False):
 
     # ------------------------------------------------------------
     # DETERMINE BOUNDS
@@ -327,7 +353,7 @@ def marching_tetrahedra(segments, max_radius, grid_spacing=1.75, *, accelerated=
                 origins, sizes = (min_x, min_y, min_z), (nx, ny, nz)
                 axes = [origin + np.arange(size, dtype=float) * grid_spacing
                         for origin, size in zip(origins, sizes)]
-                field = _sample_grid(np, axes, segments)
+                field = _sample_grid(np, axes, segments, grid_spacing=grid_spacing)
                 positive = np.zeros((nx - 1, ny - 1, nz - 1), dtype=bool)
                 negative = np.zeros_like(positive)
                 corners = [field[dx:nx - 1 + dx, dy:ny - 1 + dy, dz:nz - 1 + dz]
@@ -382,6 +408,7 @@ def marching_tetrahedra(segments, max_radius, grid_spacing=1.75, *, accelerated=
     def process_tetrahedron(tetra_points, tetra_values):
 
         intersections = []
+        crossing_edges = []
 
         for edge_a, edge_b in TET_EDGES:
 
@@ -401,6 +428,32 @@ def marching_tetrahedra(segments, max_radius, grid_spacing=1.75, *, accelerated=
                 )
 
                 intersections.append(intersection)
+                if closed_surface:
+                    crossing_edges.append((edge_a, edge_b))
+
+        if closed_surface and len(intersections) in (3, 4):
+            order = [0, 1, 2]
+            if len(intersections) == 4:
+                # Tetrahedron edges are not enumerated in polygon order.
+                # Opposite crossing edges share neither endpoint.
+                first = set(crossing_edges[0])
+                opposite = next(i for i in (1, 2, 3) if first.isdisjoint(crossing_edges[i]))
+                neighbors = [i for i in (1, 2, 3) if i != opposite]
+                order = [0, neighbors[0], opposite, neighbors[1]]
+            indices = [get_vertex_index(intersections[i]) for i in order]
+            inside = next(p for p, v in zip(tetra_points, tetra_values) if v <= 0.0)
+            for j in range(1, len(indices) - 1):
+                a, b, c = face = [indices[0], indices[j], indices[j+1]]
+                if len(set(face)) != 3:
+                    continue
+                u = subtract(vertices[b], vertices[a])
+                v = subtract(vertices[c], vertices[a])
+                normal = (u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0])
+                # One-sided vessel collision faces must point into the lumen.
+                if sum(n*d for n, d in zip(normal, subtract(inside, vertices[a]))) < 0:
+                    face[1], face[2] = face[2], face[1]
+                triangles.append(face)
+            return
 
         if len(intersections) == 3:
 
@@ -703,6 +756,7 @@ def _mesh_cache_path(network, grid_spacing):
     digest.update(source_hash.encode())
     digest.update(repr(grid_spacing).encode())
     digest.update(repr(network["paths"]).encode())
+    digest.update(repr(network.get("closed_surface", False)).encode())
 
     return os.path.join(
         os.path.abspath(MESH_CACHE_DIR), digest.hexdigest()[:24] + ".json"
@@ -765,6 +819,7 @@ def _build_vessel_mesh_uncached(network, grid_spacing):
         segments=segments,
         max_radius=max_radius,
         grid_spacing=grid_spacing,
+        closed_surface=network.get("closed_surface", False),
     )
 
     return vertices, triangles
