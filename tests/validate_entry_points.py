@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import Sofa
 import Sofa.Simulation
 
+os.environ["MS_LOG"] = "0"          # do not write hardware log files from tests
 os.environ["PHANTOM_ID"] = "1"
 os.environ["PHANTOM_VARIANT"] = "0"
 
@@ -105,6 +106,8 @@ def test_motion_scale_mapping_1to1():
         device=device,
         translation_scale=1.0,
         rotation_scale=1.0,
+        max_step_mm=None,
+        max_step_deg=None,
     )
 
     # Homing step: first poll() only zeroes, does not move the wire.
@@ -142,6 +145,8 @@ def test_motion_scale_mapping_ratio():
         device=device,
         translation_scale=0.5,   # 2:1 down-scaling
         rotation_scale=1.0,
+        max_step_mm=None,
+        max_step_deg=None,
     )
 
     input_ctrl.onAnimateBeginEvent({})  # homing

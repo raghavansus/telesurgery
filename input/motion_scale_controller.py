@@ -30,6 +30,17 @@ import Sofa
 LOG_HEARTBEAT_STEPS = 50
 MIN_INSERTION_STEP_MM = 0.05
 
+# Safety: the wire follows the device's absolute position, but never moves more than this
+# per physics step. Two failure modes of the BeamAdapter wire, both seen in practice:
+#  - a single-step forward jump of ~40 mm makes it numerically explode (node spacing
+#    -> 10^4 mm), and a stalled/starved simulation delivers exactly such jumps;
+#  - pushing the tip into the END of a branch at 1 mm/step explodes it too, while 0.5 mm/step
+#    (the keyboard path's validated step, burst-tested to full insertion) is stable.
+# So 0.5 mm/step. The cost: on slow scenes (XL phantoms run ~18 steps/s) a fast hand is
+# followed with lag instead of the run failing; MS_MAX_STEP_MM can raise it (at your risk).
+MAX_INSERTION_STEP_MM = 0.5
+MAX_ROTATION_STEP_DEG = 5.0
+
 
 class MotionScaleInputController(Sofa.Core.Controller):
 
@@ -41,12 +52,17 @@ class MotionScaleInputController(Sofa.Core.Controller):
         rotation_scale=1.0,
         debug_print_interval=60,
         log=None,
+        max_step_mm=MAX_INSERTION_STEP_MM,
+        max_step_deg=MAX_ROTATION_STEP_DEG,
         **kwargs
     ):
         super().__init__(**kwargs)
 
         self.command_controller = command_controller
         self.device = device
+        self.max_step_mm = max_step_mm
+        self.max_step_deg = max_step_deg
+        self.limited_steps = 0
 
         # Optional MotionScaleLog (input/motion_scale_log.py): a
         # crash-safe CSV of every step's targets, for diagnosing
@@ -56,6 +72,7 @@ class MotionScaleInputController(Sofa.Core.Controller):
         self._step_count = 0
         self._last_logged_target = None
         self._have_reading = False
+        self._device_generation = getattr(device, "generation", 0)
 
         self.translation_scale = translation_scale
         self.rotation_scale = rotation_scale
@@ -80,7 +97,26 @@ class MotionScaleInputController(Sofa.Core.Controller):
 
         self._step_count += 1
 
-        if self.device.poll():
+        got_reading = self.device.poll()
+
+        # The device restarts with a new power-on zero when re-plugged, so a
+        # reconnect must re-home on its next reading and leave the wire where
+        # it is, instead of reading the zero shift as a huge motion.
+        generation = getattr(self.device, "generation", 0)
+        if generation != self._device_generation:
+            self._device_generation = generation
+            self._zero_distance_mm = None
+            self._zero_rotation_deg = None
+            self._have_reading = False
+            self._base_insertion_depth = self.command_controller.get_insertion_depth()
+            self._base_rotation_deg = self.command_controller.get_rotation_degrees()
+            self.last_target_insertion = self._base_insertion_depth
+            self.last_target_rotation_deg = self._base_rotation_deg
+            got_reading = False
+            if self.log:
+                self.log.note(f"device reconnected at step {self._step_count}; re-homing on its next reading")
+
+        if got_reading:
             self._have_reading = True
 
         self._debug_print(homed=self._zero_distance_mm is not None)
@@ -126,13 +162,26 @@ class MotionScaleInputController(Sofa.Core.Controller):
         # InterventionalRadiologyController step 3) when xtip advances by
         # about its 0.01mm d_threshold -- exactly this device's quantum.
         # Only ever send no change or a change well above the threshold.
-        command_insertion = target_insertion
         current_insertion = self.command_controller.get_insertion_depth()
-        if abs(target_insertion - current_insertion) < MIN_INSERTION_STEP_MM:
-            command_insertion = current_insertion
+        delta = target_insertion - current_insertion
+        if abs(delta) < MIN_INSERTION_STEP_MM:
+            delta = 0.0
+        if self.max_step_mm is not None and abs(delta) > self.max_step_mm:
+            delta = self.max_step_mm if delta > 0 else -self.max_step_mm
+            self.limited_steps += 1
+        command_insertion = current_insertion + delta
+
+        command_rotation_deg = target_rotation_deg
+        if self.max_step_deg is not None:
+            current_rotation = self.command_controller.get_rotation_degrees()
+            rotation_delta = target_rotation_deg - current_rotation
+            if abs(rotation_delta) > self.max_step_deg:
+                rotation_delta = self.max_step_deg if rotation_delta > 0 else -self.max_step_deg
+                self.limited_steps += 1
+            command_rotation_deg = current_rotation + rotation_delta
 
         self.command_controller.set_insertion_depth(command_insertion)
-        self.command_controller.set_rotation_degrees(target_rotation_deg)
+        self.command_controller.set_rotation_degrees(command_rotation_deg)
 
         self.last_target_insertion = target_insertion
         self.last_target_rotation_deg = target_rotation_deg

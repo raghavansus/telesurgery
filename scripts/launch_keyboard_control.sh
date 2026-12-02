@@ -8,8 +8,15 @@
 #
 # Usage: scripts/launch_keyboard_control.sh --phantom=0 --variant=0
 # (select_phantom() parses --key=value; space-separated --phantom 0
-# will NOT work here, because runSofa's own CLI parser -- not
-# our script -- consumes everything after --argv).
+# will NOT work here. runSofa's --argv also takes only ONE value per
+# occurrence -- extra values after it are silently dropped -- so each
+# option below is passed with its own --argv.)
 cd "$(dirname "$0")/.."
 . scripts/sofa_env.sh
-exec runSofa -l SofaPython3 -g imgui keyboard_control.py --argv "$@"
+n=$#
+while [ "$n" -gt 0 ]; do
+    a=$1; shift
+    set -- "$@" --argv "$a"
+    n=$((n - 1))
+done
+exec runSofa -l SofaPython3 -g imgui keyboard_control.py "$@"

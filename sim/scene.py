@@ -7,9 +7,14 @@
 # phantom geometry, guidewire physics, and the command controller —
 # is built here exactly once.
 
+import math
 import os
 
 from guidewire_controller import GuidewireCommandController
+from sim.force_feedback import ForceFeedbackController
+from sim.scene_stream import SceneStreamController
+from sim.views import VIEW_NAMES, project, rotation_to_quaternion, view_basis
+from sim.guidewire import SHAFT_RADIUS
 from sim.phantoms import get_phantom, get_phantom_info, PHANTOMS
 from sim.phantoms.engine import (
     create_vessel_from_network,
@@ -86,6 +91,7 @@ def configure_root(rootNode):
         tolerance=1e-4,
         maxIt=1000,
         build_lcp=False,
+        computeConstraintForces=True,
     )
 
     rootNode.addObject(
@@ -124,6 +130,39 @@ def configure_root(rootNode):
     )
 
 
+def frame_camera(camera, network, view_name="front", aspect=1.3, fov_degrees=45.0):
+    """Point SOFA's camera along one of the participant views (sim/views.py) and
+    back it off far enough to fit the whole phantom: entrance on the right, end
+    points on the left. `aspect` is an assumed viewport width/height
+    (1.3 is conservative: SOFA's default viewport is 4:3 and wider windows have room to spare)."""
+
+    basis = view_basis(view_name)
+    points = [(p, r) for path in network["paths"] for (p, r) in path]
+
+    lows = [min(p[i] - r for p, r in points) for i in range(3)]
+    highs = [max(p[i] + r for p, r in points) for i in range(3)]
+    center = [(lows[i] + highs[i]) / 2 for i in range(3)]
+
+    screen = [(project(view_name, p), r) for p, r in points]
+    width = max(s[0] + r for s, r in screen) - min(s[0] - r for s, r in screen)
+    height = max(s[1] + r for s, r in screen) - min(s[1] - r for s, r in screen)
+    depth = max(s[2] + r for s, r in screen) - min(s[2] - r for s, r in screen)
+
+    half = math.tan(math.radians(fov_degrees) / 2)
+    distance = max(
+        (width / 2 * 1.15) / (half * aspect),
+        (height / 2 * 1.15) / half,
+    ) + depth / 2
+
+    camera.position.value = [center[i] - basis["forward"][i] * distance for i in range(3)]
+    camera.lookAt.value = center
+    camera.orientation.value = list(
+        rotation_to_quaternion(basis["right"], basis["up"], basis["forward"])
+    )
+    camera.distance.value = distance
+    camera.zFar.value = max(500.0, 3.0 * distance)
+
+
 def build_scene(
     rootNode,
     phantom_id=DEFAULT_PHANTOM_ID,
@@ -146,6 +185,11 @@ def build_scene(
 
     phantom_info = get_phantom_info(phantom_id)
     network = get_phantom(phantom_id, variant=variant)
+
+    sofa_view = os.environ.get("SOFA_VIEW", "front")
+    if sofa_view not in VIEW_NAMES:
+        raise ValueError(f"SOFA_VIEW={sofa_view!r} must be one of {VIEW_NAMES}")
+    frame_camera(rootNode.Camera, network, view_name=sofa_view)
 
     scene_info = create_vessel_from_network(
         rootNode,
@@ -191,6 +235,30 @@ def build_scene(
     )
 
     rootNode.addObject(command_controller)
+
+    if os.environ.get("FF_DISABLE") != "1":
+        force_feedback = ForceFeedbackController(
+            name="ForceFeedbackController",
+            solver=rootNode.LCPConstraintSolver,
+            command_controller=command_controller,
+            solver_mu=float(rootNode.LCPConstraintSolver.mu.value),
+        )
+        rootNode.addObject(force_feedback)
+        rootNode.force_feedback = force_feedback
+
+    if os.environ.get("SS_DISABLE") != "1":
+        scene_stream = SceneStreamController(
+            name="SceneStreamController",
+            network=network,
+            phantom_id=phantom_id,
+            phantom_name=phantom_info["name"],
+            variant=variant,
+            wire_dofs=rootNode.Guidewire.DOFs,
+            deploy_controller=deploy_controller,
+            wire_radius=SHAFT_RADIUS,
+        )
+        rootNode.addObject(scene_stream)
+        rootNode.scene_stream = scene_stream
 
     rootNode.scene_info = scene_info
     rootNode.guidewire_command_controller = command_controller

@@ -10,6 +10,7 @@ rendering caveat both apply here too:
 
     source scripts/sofa_env.sh
     MS_PORT=/dev/tty.usbserial-XXXX runSofa -l SofaPython3 -g imgui motion_scale_control.py
+    (several options: repeat --argv for each, e.g. --argv --phantom=2 --argv --translation-scale=0.5)
 
 or standalone:
 
@@ -46,10 +47,22 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sim.scene import build_scene, describe_phantoms, select_phantom
 from sim.phantoms import PHANTOMS
 from input.motion_scale_device import MotionScaleDevice, DEFAULT_BAUDRATE
-from input.motion_scale_controller import MotionScaleInputController
+from input.motion_scale_controller import (
+    MAX_INSERTION_STEP_MM,
+    MAX_ROTATION_STEP_DEG,
+    MotionScaleInputController,
+)
 from input.motion_scale_log import MotionScaleLog
 
-DEFAULT_PORT = os.environ.get("MS_PORT", "/dev/tty.usbserial-0001")
+DEFAULT_PORT = os.environ.get("MS_PORT", "auto")
+
+
+def _optional_float(name, default):
+    """Env override; "0" or "off" disables the limit (not recommended)."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return None if value.strip().lower() in ("0", "off", "none") else float(value)
 
 
 def _scale_from_env_or_argv(name, env_var, default, argv):
@@ -63,7 +76,11 @@ def _scale_from_env_or_argv(name, env_var, default, argv):
 
 def _attach_motion_scale_input(rootNode, port, baudrate, translation_scale, rotation_scale):
 
-    device = MotionScaleDevice(port=port, baudrate=baudrate)
+    device = MotionScaleDevice(
+        port=port,
+        baudrate=baudrate,
+        reconnect_interval_s=float(os.environ.get("MS_RECONNECT_S", 2.0)),
+    )
 
     log = None
     if os.environ.get("MS_LOG", "1") != "0":
@@ -79,16 +96,14 @@ def _attach_motion_scale_input(rootNode, port, baudrate, translation_scale, rota
 
     try:
         device.connect()
-        if log:
-            log.note(f"connected on {port}")
     except Exception as exc:
         if log:
             log.note(f"connect failed on {port}: {exc}")
         print(
             "MOTION SCALE DEVICE | WARNING: could not connect on "
-            f"{port} ({exc}). Scene will load, but the guidewire will "
-            "not respond to the physical device. Hardware validation "
-            "is outstanding until a device is connected."
+            f"{port} ({exc}). The scene will load and keep retrying every "
+            f"{device.reconnect_interval_s:.0f} s: plug the device in at any time and the "
+            "wire starts following it (re-homed on its first reading)."
         )
 
     input_controller = MotionScaleInputController(
@@ -98,6 +113,8 @@ def _attach_motion_scale_input(rootNode, port, baudrate, translation_scale, rota
         translation_scale=translation_scale,
         rotation_scale=rotation_scale,
         log=log,
+        max_step_mm=_optional_float("MS_MAX_STEP_MM", MAX_INSERTION_STEP_MM),
+        max_step_deg=_optional_float("MS_MAX_STEP_DEG", MAX_ROTATION_STEP_DEG),
     )
 
     rootNode.addObject(input_controller)

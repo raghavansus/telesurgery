@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Guidewire navigation</title>
+<style>
+:root{--ink:#e8e8e8;--mute:#8d8d8d;--line:#2b2b2b}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:#000;color:var(--ink);font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:22px;padding:9px 16px;border-bottom:1px solid var(--line);white-space:nowrap;min-width:0;letter-spacing:.06em}
+header .title{font-weight:700;color:#fff}
+header .meta{color:var(--mute);overflow:hidden;text-overflow:ellipsis;min-width:0;font-variant-numeric:tabular-nums}
+header .spacer{flex:1}
+#status{display:flex;align-items:center;gap:7px;color:var(--mute)}
+#dot{width:9px;height:9px;border-radius:50%;border:1.5px solid #777;background:transparent}
+#dot.live{background:#fff;border-color:#fff}
+#grid{flex:1;min-height:0;display:grid;gap:8px;padding:8px;grid-template-columns:1fr;grid-template-rows:1fr 1fr}
+.panel{position:relative;background:#000;border:1px solid var(--line);overflow:hidden;min-height:0}
+.panel canvas{position:absolute;inset:0;width:100%;height:100%}
+#message{position:absolute;inset:0;display:none;align-items:center;justify-content:center;text-align:center;color:var(--mute);padding:20px;pointer-events:none}
+</style></head><body>
+<header>
+  <div class="title">GUIDEWIRE NAVIGATION</div>
+  <div class="meta" id="phantom">&nbsp;</div>
+  <div class="meta" id="depth"></div>
+  <div class="spacer"></div>
+  <div id="status"><span id="dot"></span><span id="stext">WAITING</span></div>
+</header>
+<main id="grid">
+  <section class="panel" data-view="top"><canvas></canvas></section>
+  <section class="panel" data-view="front"><canvas></canvas></section>
+</main>
+<div id="message"></div>
+<script>
+"use strict";
+// Fluoroscopy look, strictly greyscale: bright grey field, dark contrast-filled vessels, very dark
+// radiopaque wire with a short temporal trail, quantum noise, vignette into black, white overlays.
+const FIELD = 0.74;                         // background luminance of the field
+const FRAME_MS = 1000 / 30;
+
+const panels = [...document.querySelectorAll(".panel")].map(el => {
+  const canvas = el.querySelector("canvas");
+  const mk = () => document.createElement("canvas");
+  return {el, name: el.dataset.view, canvas, ctx: canvas.getContext("2d"),
+          base: mk(), trail: mk(), labels: mk(), vignette: mk(), view: null, scale: 1};
+});
+let scene = null, sceneVersion = null, wire = null, lastSceneLoad = 0, lastDraw = 0;
+const $ = id => document.getElementById(id);
+const gray = (l, a = 1) => `rgba(${Math.round(l * 255)},${Math.round(l * 255)},${Math.round(l * 255)},${a})`;
+
+function showMessage(text) { const m = $("message"); m.style.display = text ? "flex" : "none"; m.textContent = text || ""; }
+
+// Deterministic pseudo-random, so the background looks the same on every layout.
+function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+
+// Quantum-noise tile, reused every frame at a random offset.
+const noiseTile = (() => {
+  const c = document.createElement("canvas"); c.width = c.height = 256;
+  const x = c.getContext("2d"), d = x.createImageData(256, 256), r = rng(7);
+  for (let i = 0; i < d.data.length; i += 4) {
+    const v = r() < 0.5 ? 0 : 255;
+    d.data[i] = d.data[i + 1] = d.data[i + 2] = v;
+    d.data[i + 3] = Math.floor(r() * r() * 70);
+  }
+  x.putImageData(d, 0, 0); return c;
+})();
+
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const proj = (view, p) => [dot3(p, view.right), dot3(p, view.up)];
+
+async function loadScene() {
+  lastSceneLoad = Date.now();
+  try {
+    const r = await fetch("/geometry", {cache: "no-store"});
+    if (!r.ok) { showMessage("NO SCENE. START THE SIMULATION."); return; }
+    scene = await r.json();
+    sceneVersion = scene.version;
+    $("phantom").textContent = `${scene.phantom.name.toUpperCase()}  PHANTOM ${scene.phantom.id}`;
+    showMessage("");
+    layout();
+  } catch (e) { showMessage("CANNOT REACH THE DISPLAY SERVER"); }
+}
+
+function sceneBounds(view) {
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  const grow = (p, r) => { const [x, y] = proj(view, p); x0 = Math.min(x0, x - r); x1 = Math.max(x1, x + r); y0 = Math.min(y0, y - r); y1 = Math.max(y1, y + r); };
+  for (const path of scene.paths) for (const q of path) grow(q, q[3]);
+  for (const t of Object.values(scene.targets)) grow(t, 2);
+  return {x0, x1, y0, y1};
+}
+
+function layout() {
+  if (!scene) return;
+  const dpr = window.devicePixelRatio || 1;
+  for (const p of panels) {
+    const w = Math.max(10, Math.round(p.el.clientWidth * dpr)), h = Math.max(10, Math.round(p.el.clientHeight * dpr));
+    for (const c of [p.canvas, p.base, p.trail, p.labels, p.vignette]) { c.width = w; c.height = h; }
+    p.w = w; p.h = h; p.dpr = dpr;
+    p.view = scene.views[p.name];
+    p.bounds = sceneBounds(p.view);
+    const margin = 36 * dpr;
+    p.fit = Math.min((w - 2 * margin) / (p.bounds.x1 - p.bounds.x0), (h - 2 * margin) / (p.bounds.y1 - p.bounds.y0));
+  }
+  const shared = Math.min(...panels.map(p => p.fit));     // top and front share the insertion axis: one scale
+  for (const p of panels) {
+    p.scale = shared;
+    p.cx = (p.bounds.x0 + p.bounds.x1) / 2; p.cy = (p.bounds.y0 + p.bounds.y1) / 2;
+    buildBase(p); buildLabels(p); buildVignette(p);
+  }
+}
+
+const toPx = (p, pt) => { const [x, y] = proj(p.view, pt); return [p.w / 2 + (x - p.cx) * p.scale, p.h / 2 - (y - p.cy) * p.scale]; };
+
+function silhouette(p, widthExtra) {
+  // Union of all vessel tubes as one opaque black shape (so overlaps never double up).
+  const c = document.createElement("canvas"); c.width = p.w; c.height = p.h;
+  const x = c.getContext("2d"); x.lineCap = x.lineJoin = "round"; x.strokeStyle = "#000";
+  for (const path of scene.paths)
+    for (let i = 0; i < path.length - 1; i++) {
+      const a = toPx(p, path[i]), b = toPx(p, path[i + 1]);
+      x.lineWidth = (path[i][3] + path[i + 1][3]) * p.scale + widthExtra;
+      x.beginPath(); x.moveTo(a[0], a[1]); x.lineTo(b[0], b[1]); x.stroke();
+    }
+  return c;
+}
+
+function buildBase(p) {
+  const c = p.base.getContext("2d"), {w, h, dpr} = p, r = rng(11 + p.w);
+  c.clearRect(0, 0, w, h);
+  c.fillStyle = gray(FIELD); c.fillRect(0, 0, w, h);
+  // Faint low-frequency soft-tissue mottling.
+  for (let i = 0; i < 38; i++) {
+    const x = r() * w, y = r() * h, rad = (0.08 + r() * 0.22) * Math.max(w, h);
+    const g = c.createRadialGradient(x, y, 0, x, y, rad), dark = r() < 0.6;
+    g.addColorStop(0, dark ? "rgba(0,0,0,0.045)" : "rgba(255,255,255,0.04)"); g.addColorStop(1, "rgba(0,0,0,0)");
+    c.fillStyle = g; c.fillRect(0, 0, w, h);
+  }
+  // Contrast-filled lumen: soft scatter halo, body, then a denser core where the vessel is thick.
+  const sil = silhouette(p, 0), body = Math.max(...scene.paths.flat().map(q => q[3])) * p.scale;
+  const blurred = (src, px, alpha) => {
+    c.save(); c.globalAlpha = alpha;
+    if ("filter" in c) c.filter = `blur(${px}px)`;
+    c.drawImage(src, 0, 0); c.restore();
+  };
+  blurred(silhouette(p, 10 * dpr), 7 * dpr, 0.10);
+  blurred(sil, 0.9 * dpr, 0.40);
+  blurred(sil, Math.max(2 * dpr, body * 0.55), 0.26);
+  // Detector softness.
+  const soft = document.createElement("canvas"); soft.width = w; soft.height = h;
+  const s = soft.getContext("2d"); if ("filter" in s) s.filter = `blur(${0.7 * dpr}px)`; s.drawImage(p.base, 0, 0);
+  c.clearRect(0, 0, w, h); c.drawImage(soft, 0, 0);
+}
+
+function buildVignette(p) {
+  const c = p.vignette.getContext("2d"), {w, h} = p;
+  c.clearRect(0, 0, w, h);
+  const g = c.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.30, w / 2, h / 2, Math.hypot(w, h) * 0.52);
+  g.addColorStop(0, "rgba(0,0,0,0)"); g.addColorStop(0.6, "rgba(0,0,0,0.30)"); g.addColorStop(1, "rgba(0,0,0,0.95)");
+  c.fillStyle = g; c.fillRect(0, 0, w, h);
+}
+
+function buildLabels(p) {
+  const c = p.labels.getContext("2d"), {w, h, dpr} = p;
+  c.clearRect(0, 0, w, h);
+  const font = (px, wt = 700) => `${wt} ${px * dpr}px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+  const text = (t, x, y, align = "left", px = 12) => {
+    c.font = font(px); c.textAlign = align; c.textBaseline = "top";
+    c.lineWidth = 3.5 * dpr; c.strokeStyle = "rgba(0,0,0,0.85)"; c.lineJoin = "round"; c.strokeText(t, x, y);
+    c.fillStyle = "#fff"; c.fillText(t, x, y);
+  };
+  text(p.name.toUpperCase(), 14 * dpr, 12 * dpr, "left", 13);
+
+  // Entrance marker at the vessel entrance on the right.
+  const e = toPx(p, scene.entry), er = (scene.paths[0].length > 1 ? scene.paths[0][1][3] : 4) * p.scale;
+  c.strokeStyle = "#fff"; c.lineWidth = 2 * dpr; c.lineCap = "round";
+  c.beginPath(); c.moveTo(e[0] + 22 * dpr, e[1]); c.lineTo(e[0] + 6 * dpr, e[1]);
+  c.moveTo(e[0] + 13 * dpr, e[1] - 6 * dpr); c.lineTo(e[0] + 6 * dpr, e[1]); c.lineTo(e[0] + 13 * dpr, e[1] + 6 * dpr); c.stroke();
+  text("ENTRANCE", e[0] + 6 * dpr, Math.max(26 * dpr, e[1] - er - 24 * dpr), "center", 12);
+
+  // Targets: radiopaque-style ring markers with labels, placed to avoid each other.
+  const markers = Object.entries(scene.targets).map(([name, pos]) => { const [x, y] = toPx(p, pos); return {name, x, y, r: Math.max(7 * dpr, 2.2 * p.scale)}; });
+  for (const m of markers) {
+    c.lineWidth = 2.5 * dpr; c.strokeStyle = "#000"; c.beginPath(); c.arc(m.x, m.y, m.r + 1.2 * dpr, 0, 2 * Math.PI); c.stroke();
+    c.lineWidth = 2 * dpr; c.strokeStyle = "#fff"; c.beginPath(); c.arc(m.x, m.y, m.r, 0, 2 * Math.PI); c.stroke();
+    c.fillStyle = "rgba(255,255,255,0.35)"; c.fill();
+  }
+  const boxes = [], gap = 4 * dpr, th = 13 * dpr;
+  c.font = font(12);
+  const overlap = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+  const hitsMarker = (b, skip) => markers.some(o => o !== skip && o.x + o.r > b.x && o.x - o.r < b.x + b.w && o.y + o.r > b.y && o.y - o.r < b.y + b.h);
+  for (const m of markers) {
+    const tw = c.measureText(m.name).width;
+    const cand = [
+      {x: m.x - tw / 2, y: m.y - m.r - gap - th}, {x: m.x - tw / 2, y: m.y + m.r + gap},
+      {x: m.x + m.r + gap, y: m.y - th / 2}, {x: m.x - m.r - gap - tw, y: m.y - th / 2},
+      {x: m.x + m.r * 0.7, y: m.y - m.r * 1.8 - th}, {x: m.x - m.r * 0.7 - tw, y: m.y + m.r * 1.3},
+    ].map(b => ({...b, w: tw, h: th}));
+    const box = cand.find(b => !boxes.some(o => overlap(b, o)) && !hitsMarker(b, m)) || cand[0];
+    boxes.push(box); text(m.name, box.x, box.y, "left", 12);
+  }
+
+  // Scale bar (same scale in both views).
+  const nice = [5, 10, 20, 25, 50, 100], target = (w * 0.14) / p.scale;
+  const mm = nice.reduce((a, b) => Math.abs(b - target) < Math.abs(a - target) ? b : a);
+  const bx = 16 * dpr, by = h - 22 * dpr, len = mm * p.scale;
+  c.strokeStyle = "#fff"; c.lineWidth = 2 * dpr;
+  c.beginPath(); c.moveTo(bx, by); c.lineTo(bx + len, by); c.moveTo(bx, by - 5 * dpr); c.lineTo(bx, by + 5 * dpr); c.moveTo(bx + len, by - 5 * dpr); c.lineTo(bx + len, by + 5 * dpr); c.stroke();
+  text(`${mm} MM`, bx + len + 8 * dpr, by - 7 * dpr, "left", 11);
+}
+
+function drawWireTrail(p) {
+  // Temporal integration: the previous frame fades, the current wire is drawn dark on top.
+  const c = p.trail.getContext("2d");
+  c.save(); c.globalCompositeOperation = "destination-out"; c.fillStyle = "rgba(0,0,0,0.45)"; c.fillRect(0, 0, p.w, p.h); c.restore();
+  if (!wire || wire.length < 2) return;
+  c.lineCap = c.lineJoin = "round";
+  const width = Math.max(2.6 * p.dpr, 2 * scene.wire_radius * p.scale * 1.4);
+  c.save(); c.shadowColor = "rgba(0,0,0,0.65)"; c.shadowBlur = 3 * p.dpr; c.strokeStyle = "rgba(0,0,0,0.96)"; c.lineWidth = width;
+  c.beginPath(); wire.forEach((pt, i) => { const [x, y] = toPx(p, pt); i ? c.lineTo(x, y) : c.moveTo(x, y); }); c.stroke();
+  const [tx, ty] = toPx(p, wire[wire.length - 1]);                // radiopaque tip
+  c.fillStyle = "rgba(0,0,0,1)"; c.beginPath(); c.arc(tx, ty, width * 0.95, 0, 2 * Math.PI); c.fill(); c.restore();
+}
+
+function drawFrame(now) {
+  requestAnimationFrame(drawFrame);
+  if (!scene || now - lastDraw < FRAME_MS) return;
+  lastDraw = now;
+  for (const p of panels) {
+    drawWireTrail(p);
+    const c = p.ctx;
+    c.globalCompositeOperation = "source-over";
+    c.drawImage(p.base, 0, 0);
+    c.drawImage(p.trail, 0, 0);
+    // Quantum mottle: same tile, new random offset each frame.
+    c.save(); c.translate(-Math.floor(Math.random() * 256), -Math.floor(Math.random() * 256));
+    c.fillStyle = c.createPattern(noiseTile, "repeat"); c.fillRect(0, 0, p.w + 256, p.h + 256); c.restore();
+    c.drawImage(p.vignette, 0, 0);
+    c.drawImage(p.labels, 0, 0);
+  }
+}
+
+async function pollWire() {
+  try {
+    const r = await (await fetch("/wire", {cache: "no-store"})).json();
+    const live = r.wire !== null && r.age_s < 1.5;
+    $("dot").className = live ? "live" : "";
+    $("stext").textContent = live ? "LIVE" : (r.wire ? `NO DATA ${r.age_s.toFixed(0)} S` : "WAITING");
+    if (r.wire) {
+      if (r.scene_version !== sceneVersion && Date.now() - lastSceneLoad > 1000) await loadScene();
+      wire = r.wire; $("depth").textContent = `INSERTION ${r.xtip.toFixed(1)} MM`;
+    }
+  } catch (e) { $("dot").className = ""; $("stext").textContent = "SERVER UNREACHABLE"; }
+}
+
+new ResizeObserver(() => layout()).observe($("grid"));
+window.addEventListener("resize", () => layout());
+loadScene();
+setInterval(pollWire, 33);
+requestAnimationFrame(drawFrame);
+</script></body></html>

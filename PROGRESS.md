@@ -161,6 +161,202 @@ phantom 4 (Gentle Curve XL) 296.6mm/63.4mm margin, phantom 5
   (0.05 mm), otherwise no change. The replay that crashed every time now
   completes. Not yet re-confirmed on the physical device.
 
+## Force feedback + force simulator display (branch force_scaling_study)
+No haptic device exists yet, so forces are computed and shown on screen.
+- **Source of forces**: `LCPConstraintSolver` now has `computeConstraintForces=True`
+  (verified to leave the physics bit-identical). `sim/force_feedback.py::
+  ForceFeedbackController` reads `constraintForces` after every step;
+  `sim/force_model.py` (SOFA-free, unit-tested) turns it into:
+  - **wall contact force**: sum of the normal components over all active
+    contacts (also: largest single contact, contact count);
+  - **insertion resistance**: signed axial force at the hand = wall friction
+    (sum of tangential contact forces) + modelled introducer/valve friction
+    (`DEFAULT_INTRODUCER_FRICTION_MN` = 10 mN, env `FF_VALVE_MN`), signed by
+    insertion velocity (positive resists pushing in, negative resists pulling out).
+  Values are lightly smoothed (50 ms sim-time constant) for display.
+- **Units are an explicit assumption, and the solver value is force/dt**: the
+  solver is unit-agnostic. We read `youngModulus=45000` as MPa (a 45 GPa
+  nitinol-like core), so one force unit is one newton (`FORCE_UNIT_TO_MN = 1000`).
+  Reading it as kPa would make every force 1000x smaller. Separately, the
+  constraint solver's `constraintForces` is force/dt, not force: an undamped
+  particle held at the contact distance under a known load F0 gave solver
+  values of 100.6 x F0 at dt=0.01 and 203 x F0 at dt=0.005 (= F0/dt), so
+  `ForceModel.update` multiplies by dt. (An earlier version of this feature
+  skipped that and over-reported every force 100x; `test_force_model.py` now
+  pins the scaling.)
+- **Measured magnitudes** (scripted 0.5 mm/step insertion with light steering):
+  phantom 3, free navigation: wall contact median 0.001 mN, p95 0.14 mN, max
+  0.75 mN; last 15 mm (wire jammed at the branch end): median 26 mN, max 98 mN.
+  Phantom 5 (XL), free navigation: median 0.35 mN, p95 2.4 mN, max 6.8 mN
+  (wire touches the wall on 99% of steps). Insertion resistance is ~10 mN
+  (introducer term) plus 0.1-4 mN of wall friction. These are what the
+  simulation's physics gives for a nitinol-like wire in wide lumens, not
+  calibrated clinical values; a real wire in a tighter vessel would show more.
+- **Known limits**: (1) wall friction uses the sim's mu=0.05, so it is tiny
+  (a few uN to ~0.1 mN in free navigation, up to ~4 mN when jammed); the 10 mN introducer term dominates insertion
+  resistance in free navigation. `FF_MU` retargets the *reported* friction
+  coefficient without touching physics. (2) The axial component of a head-on
+  tip contact (buckling resistance) is not captured; only friction + the
+  introducer term is. (3) Driving into the open end of a branch jams the wire
+  (about 100 mN seen on phantom 3) -- the solver faithfully reporting the jam,
+  not a calibrated clinical value. (4) Introducer friction and the unit
+  reading are assumptions, not measurements.
+- **Display** (`tools/force_display.py`, standard library only, separate
+  process): two vertical bar graphs, each completely filled (and badged MAX) at
+  its configured maximum force and colored green -> amber -> red as it fills,
+  with a peak marker and a max-force selector. Wall contact is a magnitude bar;
+  insertion resistance is shown as a magnitude bar plus a direction label
+  (pushing in / pulling out). Default maximum is 100 mN for both
+  (`--wall-max-mN`, `--insertion-max-mN`; the page remembers a changed
+  selection). Run `sh scripts/launch_force_display.sh` (add `--demo` for synthetic
+  data, `--open` to open a browser) and open http://localhost:8765. The sim sends JSON over
+  UDP 127.0.0.1:5557 (env `FF_HOST`/`FF_PORT`, `FF_SEND_HZ` default 30,
+  `FF_DISABLE=1` off, `FF_PRINT=1` prints once a second). The two values are also
+  SOFA Data fields (`wallContactForce_mN`, `insertionForce_mN`) on
+  `ForceFeedbackController`, and `rootNode.force_feedback.sample` holds the
+  latest `ForceSample` for a future haptic driver.
+- **Tests**: `tests/test_force_model.py` (SOFA-free), `tests/validate_force_feedback.py`
+  (real scene: sane values, Coulomb cone, sign flips on retraction, Data fields,
+  UDP payload, disable switch). Page checked in the built-in browser with both
+  demo data and a live scripted simulation.
+
+## Keyboard input: SOFA windows delivered no key events (2 Nov)
+On the user's machine neither `-g imgui` nor `-g glfw` windows delivered any
+key event to the scene (mouse clicks did arrive), so d/a/e/q did nothing even
+though the controller logic is fine (headless test: 20 `d` = +10 mm exactly).
+Ruled out: the `-a` flag, XL-phantom frame rate (same on phantom 3 at ~80
+steps/s), app activation (runSofa becomes the frontmost app). Cause not found;
+keys worked on this machine in earlier sessions. Three independent input routes
+now feed the same `GuidewireCommandController.onKeypressedEvent`:
+1. SOFA's own window key events (unchanged; dead on this machine).
+2. **Browser page (recommended)**: `tools/force_display.py` serves a "Wire
+   control" panel (buttons + d/a/e/q while the page is focused, hold to repeat,
+   live "Wire depth" and "Commands sent" readout). It POSTs to `/command`
+   (requires the `X-Requested-With: fetch` header, which other sites cannot
+   send cross-origin), which forwards UDP to `sim/remote_keys.py` on
+   127.0.0.1:5558 (`RK_PORT`, `RK_DISABLE=1`). Presses are dropped while 10+
+   steps of motion are already queued, so holding a key on a slow scene cannot
+   overshoot. Needs the display restarted to pick up the new page.
+3. **Terminal**: `sim/terminal_keys.py` reads d/a/e/q typed into the Terminal that
+   launched runSofa (cbreak mode, polled per step; `TERMINAL_KEYS=0` disables;
+   `stty sane` if runSofa is killed hard). That terminal does not echo, so
+   typing in the wrong window gives no visible sign -- why route 2 exists.
+- **Why the browser route "did nothing" for the user (found 2 Nov)**: SOFA
+  can rebuild the scene inside the same runSofa process (reload). The old
+  scene's UDP socket still held 127.0.0.1:5558, so the rebuilt
+  `RemoteKeyController` hit "Address already in use", detached silently, and
+  commands piled up unread (11 KB queued on the live process) while the wire sat
+  at its starting depth. Reproduced headless by building the scene twice in one
+  process; fixed by keeping one socket per port on `sys` (survives reloads) and
+  reusing it. The same change makes malformed (non-dict JSON) packets harmless
+  and the terminal-key controller remember the terminal's original mode across
+  reloads. Regression: `test_scene_reload_keeps_working`. A run started before
+  this fix must be restarted.
+- `KEY_DEBUG=1` (sim/key_debug.py) logs every key/mouse/other event the scene
+  receives to `logs/key_events_*.log`.
+- Verified: real imgui window + keys typed via a pty (23 -> 33 mm for 20 `d`);
+  display page -> simulation round trip (20 `d` -> 33.00, 6 `a` -> 30.00);
+  `tests/validate_remote_keys.py`.
+- At ~18 steps/s on XL phantoms each press is 0.5 mm per step, so holding a key
+  moves the wire ~9 mm/s there (~40 mm/s on phantom 3).
+
+## Motion Scaling study readiness (2 Dec)
+Goal: a fully running device-driven simulation for the Motion Scaling study.
+Real hardware was NOT attached this session (no /dev/tty.usbserial*), so the
+whole path was validated against a stand-in device on a pseudo-serial port
+(`tests/validate_hardware_loop.py`: real protocol, real pyserial, real
+`motion_scale_control.createScene`).
+- **Found and fixed: scaling ratios were silently ignored.** `runSofa --argv`
+  takes ONE value per occurrence; `--argv --phantom=3 --translation-scale=0.5`
+  delivers only `--phantom=3`. So `--variant`, `--translation-scale` and
+  `--rotation-scale` never reached the scene (variant 0 / 1:1 are defaults, which
+  hid it). Fix: both launchers pass each option with its own `--argv`; the docs
+  now say so. This affected every earlier multi-option command.
+- **One-command launcher**: `sh scripts/launch_motion_scale.sh --phantom=5
+  --translation-scale=0.5 --rotation-scale=1.0` starts the force display (browser)
+  and the device-driven simulation; the display is stopped when the sim exits.
+  Env: `MS_PORT`, `NO_DISPLAY=1`, `SOFA_GUI`, `SOFA_EXTRA`.
+- **Port auto-detection** (`MS_PORT` default is now `auto`): first of
+  /dev/tty.usbserial*, usbmodem*, wchusbserial*, SLAB_USBtoUART* (priority in that
+  order); a notice is printed when several exist.
+- **Plug in any time / survive unplug**: the device retries every 2 s
+  (`MS_RECONNECT_S`). On every (re)connect the controller re-homes on the device's
+  first new reading (the device restarts with a new power-on zero when re-plugged),
+  leaving the wire where it was. Tested: launch with no device, plug in, unplug,
+  replug onto a device with a different zero -> no jump, tracking resumes.
+- Earlier same-day fixes still apply: homing waits for a real reading; 0.05 mm
+  insertion deadband avoids the BeamAdapter 0.01 mm out-of-bounds crash.
+- **Still unverified on real hardware**: sign/scale/feel of the device, the
+  deadband/homing fixes on the physical device, and the unplug path on a real USB
+  port (a pty cannot raise the OS error a vanished USB port does; it was emulated
+  by closing the port).
+- Known limit: the device reports every ~200 ms, so fast hand motion arrives as
+  jumps of several mm per reading; the wire follows each absolute target
+  immediately (no interpolation or rate limit).
+
+## Participant views (top and front; isometric switched off)
+Single source of truth: `sim/views.py` (pure Python). World +Z is the insertion
+axis. The participant moves the device left to right, so the ENTRANCE IS ON THE
+RIGHT and the END POINTS ON THE LEFT in every view: +Z always points left, the
+wire travels right-to-left as it is inserted.
+- Active views (`VIEW_NAMES = ("top", "front")`): front looks along +Y, right=-Z,
+  up=+X; top looks along -X (from the top of the front view), right=-Z, up=+Y.
+  The isometric basis is still defined (viewer at (+1,-1,+1), +Z left, +X up) but
+  OFF: to bring it back add "isometric" to `VIEW_NAMES` and a panel to
+  `tools/participant.html` (`test_isometric_is_kept_ready_but_off` guards the math).
+- `sim/scene_stream.py` (attached by `build_scene`; `SS_DISABLE=1` off) streams over
+  UDP the wire's real node positions (`kind: wire`, ~30 Hz, `SS_HZ`) AND the static
+  scene (`kind: scene`, vessel centerline tubes + radii, targets, entry, view
+  bases; first step, then every 2 s). The display serves the geometry from that
+  stream, so the page always draws the very simulation it shows. The scene is also
+  written to `run/scene.json` (gitignored; `SCENE_FILE` overrides) as a fallback
+  only: a shared file could be overwritten by another run and made the page reload
+  geometry in a loop, so the page also refetches at most once per second.
+- `tools/participant.html`, served at `http://localhost:8765/participant` by
+  `tools/force_display.py` (`/geometry`, `/wire` endpoints): two stacked panels,
+  TOP above FRONT on ONE shared scale so the insertion axis lines up; ENTRANCE
+  label and arrow at the vessel entrance on the right; targets G1-G5 with
+  collision-avoiding labels; the wire in red; live insertion depth. Deliberately
+  bare: no subtitles, no click-to-enlarge, no experimenter controls. Light theme.
+- The SOFA window follows the same convention: `frame_camera` in `sim/scene.py`
+  frames the camera on the front view, fitted to each phantom (conservatively for a
+  4:3 viewport). `SOFA_VIEW=top` picks the other active view. Checked against SOFA's
+  own modelViewMatrix, not by eye.
+- Verified: `tests/test_views.py` (entrance right / every target and branch end
+  left, all 8 phantoms x 4 variants x both views), `tests/validate_scene_stream.py`
+  (exported tubes reproduce the real mesh within 0.73 mm; wire stream equals the
+  simulation's node positions; SOFA camera). Page checked in the browser pane with
+  a live simulation at pane size and at 1470x837.
+- Not done yet: forces and trial controls are not on the participant page; vessel
+  is drawn as a 2D silhouette (orthographic), not shaded 3D; the SOFA window itself
+  was not viewed (no screen-capture permission), only its camera matrices. On a
+  wide screen the vessel fills about half the width because the panels are wide and
+  short and both views share one scale.
+
+## Fluoroscopy look + wire-explosion fix (2 Dec)
+- **Participant page restyled as a fluoroscopy image, strictly greyscale**
+  (`tools/participant.html`): bright grey field with soft mottling, dark
+  contrast-filled vessels (soft scatter halo + denser core), a very dark radiopaque
+  wire with a short temporal trail (previous frame fades) and tip, animated quantum
+  noise, vignette into black, white monospace overlays (view name, ENTRANCE arrow,
+  scale bar, ring markers for targets G1-G5). No colour anywhere. Still top above
+  front on one shared scale, entrance right. Uses `ctx.filter` blur where available.
+- **Found: the wire can numerically explode** (BeamAdapter node spacing 10^2-10^4 mm,
+  tip far outside the vessel) in two ways: (1) a single-step forward jump of ~40 mm
+  (20 mm is still stable); (2) pushing the tip into the end of a branch at 1 mm/step
+  (0.5 mm/step, the keyboard path's validated step, is stable). A stalled/starved
+  simulation causes (1) and the device path applied the device's absolute position
+  with no per-step limit, which blew up the 2 Dec demo (~108 mm in phantom 3).
+- **Fix** (`input/motion_scale_controller.py`): per-step motion limit,
+  `MAX_INSERTION_STEP_MM = 0.5`, `MAX_ROTATION_STEP_DEG = 5.0` (`MS_MAX_STEP_MM`,
+  `MS_MAX_STEP_DEG`; `0`/`off` disables, not recommended). The wire follows the
+  device's absolute position but ramps; on slow scenes (XL ~18 steps/s) a fast hand
+  is followed with lag instead of failing. `tests/validate_motion_limits.py`:
+  a 60 mm jump ramps at <= 0.5 mm/step and still arrives; 900 steps of random wild
+  jumps keep the wire intact and the tip inside; the same input unlimited explodes
+  at step 90. (BeamAdapter bunches the first ~8 nodes at the entrance after
+  retract/re-insert, one ~3 mm gap: harmless, excluded from the spacing check.)
+
 ## Testing status
 - `tests/validate_burst_input.py` — **PASSED for all 8 phantoms**
   (0-7) against the current geometry, including the 4 new XL phantoms.

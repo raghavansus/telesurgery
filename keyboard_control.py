@@ -18,7 +18,7 @@ flags matter on this local SOFA build:
 
     source scripts/sofa_env.sh
     runSofa -l SofaPython3 -g imgui keyboard_control.py
-    runSofa -l SofaPython3 -g imgui keyboard_control.py --argv --phantom=2 --variant=0
+    runSofa -l SofaPython3 -g imgui keyboard_control.py --argv --phantom=2 --argv --variant=0
 
 or scripts/launch_keyboard_control.sh --phantom=2 --variant=0
 
@@ -57,6 +57,20 @@ def createScene(rootNode):
     phantom_id, variant = select_phantom(sys.argv[1:])
 
     build_scene(rootNode, phantom_id=phantom_id, variant=variant)
+
+    if os.environ.get("KEY_DEBUG") == "1":
+        from sim.key_debug import KeyEventLogger
+        key_logger = KeyEventLogger(name="KeyEventLogger")
+        rootNode.addObject(key_logger)
+        print(f"KEY DEBUG | logging every key/mouse event to {key_logger.path}")
+
+    from sim.terminal_keys import maybe_attach
+    maybe_attach(rootNode)
+
+    from sim.remote_keys import maybe_attach as attach_remote_keys
+    remote_keys = attach_remote_keys(rootNode)
+    if remote_keys is not None and hasattr(rootNode, "force_feedback"):
+        rootNode.force_feedback.remote_keys = remote_keys
 
     print("KEYBOARD CONTROL | d=insert  a=retract  e=rotate+  q=rotate-")
     print("Available phantoms:")
