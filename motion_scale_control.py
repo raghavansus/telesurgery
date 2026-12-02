@@ -158,6 +158,7 @@ def createScene(rootNode):
 
 def main():
     import argparse
+    import time
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -169,7 +170,12 @@ def main():
     parser.add_argument("--baud", type=int, default=DEFAULT_BAUDRATE)
     parser.add_argument("--translation-scale", type=float, default=1.0)
     parser.add_argument("--rotation-scale", type=float, default=1.0)
+    parser.add_argument("--headless", action="store_true",
+                        help="run the serial simulation without a SOFA window")
+    parser.add_argument("--steps", type=int, help="stop after this many headless steps")
     args = parser.parse_args()
+    if args.steps is not None and (not args.headless or args.steps < 1):
+        parser.error("--steps requires --headless and a positive count")
 
     os.environ["PHANTOM_ID"] = str(args.phantom)
     os.environ["PHANTOM_VARIANT"] = str(args.variant)
@@ -180,9 +186,28 @@ def main():
 
     import Sofa
     import Sofa.Simulation
-    import Sofa.Gui
 
     root = Sofa.Core.Node("root")
+    if args.headless:
+        createScene(root)
+        Sofa.Simulation.init(root)
+        print("HARDWARE SIMULATION READY", flush=True)
+        steps = 0
+        try:
+            while args.steps is None or steps < args.steps:
+                started = time.monotonic()
+                dt = float(root.dt.value)
+                Sofa.Simulation.animate(root, dt)
+                steps += 1
+                time.sleep(max(0, dt - (time.monotonic() - started)))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            Sofa.Simulation.unload(root)
+        print(f"HARDWARE SIMULATION STOPPED | steps={steps}", flush=True)
+        return
+
+    import Sofa.Gui
 
     # See keyboard_control.py's main() for a known limitation of this
     # standalone launch path on this local SOFA build: prefer

@@ -233,7 +233,24 @@ def interpolate_isosurface(p1, p2, value1, value2):
     return lerp(p1, p2, t)
 
 
-def marching_tetrahedra(segments, max_radius, grid_spacing=1.75):
+def _sample_grid(np, axes, segments):
+    """Same distance/radius arithmetic as vessel_field, vectorized over a grid."""
+    x, y, z = axes[0][:, None, None], axes[1][None, :, None], axes[2][None, None, :]
+    values = np.full(tuple(map(len, axes)), np.inf)
+    for (ax, ay, az), ra, (bx, by, bz), rb in segments:
+        dx, dy, dz = bx - ax, by - ay, bz - az
+        squared = dx * dx + dy * dy + dz * dz
+        if squared < 1e-12:
+            t = 0.0
+        else:
+            t = np.clip(((x - ax) * dx + (y - ay) * dy + (z - az) * dz) / squared, 0, 1)
+        px, py, pz = x - (ax + t * dx), y - (ay + t * dy), z - (az + t * dz)
+        signed = np.sqrt(px * px + py * py + pz * pz) - (ra + (rb - ra) * t)
+        np.minimum(values, signed, out=values)
+    return values
+
+
+def marching_tetrahedra(segments, max_radius, grid_spacing=1.75, *, accelerated=None):
 
     # ------------------------------------------------------------
     # DETERMINE BOUNDS
@@ -298,6 +315,37 @@ def marching_tetrahedra(segments, max_radius, grid_spacing=1.75):
             field_cache[key] = vessel_field(position, segments)
 
         return field_cache[key]
+
+    def iter_cubes():
+        if accelerated is not False and nx * ny * nz <= 2_000_000:
+            try:
+                import numpy as np
+            except ImportError:
+                if accelerated:
+                    raise
+            else:
+                origins, sizes = (min_x, min_y, min_z), (nx, ny, nz)
+                axes = [origin + np.arange(size, dtype=float) * grid_spacing
+                        for origin, size in zip(origins, sizes)]
+                field = _sample_grid(np, axes, segments)
+                positive = np.zeros((nx - 1, ny - 1, nz - 1), dtype=bool)
+                negative = np.zeros_like(positive)
+                corners = [field[dx:nx - 1 + dx, dy:ny - 1 + dy, dz:nz - 1 + dz]
+                           for dx, dy, dz in CUBE_CORNERS]
+                for corner in corners:
+                    positive |= corner >= 0
+                    negative |= corner <= 0
+                for i, j, k in np.argwhere(positive & negative).tolist():
+                    yield i, j, k, [float(corner[i, j, k]) for corner in corners]
+                return
+
+        for i in range(nx - 1):
+            for j in range(ny - 1):
+                for k in range(nz - 1):
+                    values = [field_value(i + dx, j + dy, k + dz)
+                              for dx, dy, dz in CUBE_CORNERS]
+                    if min(values) <= 0.0 <= max(values):
+                        yield i, j, k, values
 
     vertices = []
     triangles = []
@@ -374,39 +422,13 @@ def marching_tetrahedra(segments, max_radius, grid_spacing=1.75):
     # LOOP OVER VOXELS
     # ------------------------------------------------------------
 
-    for i in range(nx - 1):
-
-        for j in range(ny - 1):
-
-            for k in range(nz - 1):
-
-                cube_points = []
-                cube_values = []
-
-                for dx, dy, dz in CUBE_CORNERS:
-
-                    gi = i + dx
-                    gj = j + dy
-                    gk = k + dz
-
-                    cube_points.append(grid_position(gi, gj, gk))
-                    cube_values.append(field_value(gi, gj, gk))
-
-                minimum = min(cube_values)
-                maximum = max(cube_values)
-
-                if minimum > 0.0:
-                    continue
-
-                if maximum < 0.0:
-                    continue
-
-                for tetra in CUBE_TETRAHEDRA:
-
-                    tetra_points = [cube_points[index] for index in tetra]
-                    tetra_values = [cube_values[index] for index in tetra]
-
-                    process_tetrahedron(tetra_points, tetra_values)
+    for i, j, k, cube_values in iter_cubes():
+        cube_points = [grid_position(i + dx, j + dy, k + dz)
+                       for dx, dy, dz in CUBE_CORNERS]
+        for tetra in CUBE_TETRAHEDRA:
+            tetra_points = [cube_points[index] for index in tetra]
+            tetra_values = [cube_values[index] for index in tetra]
+            process_tetrahedron(tetra_points, tetra_values)
 
     print(
         "Phantom mesh generated | "

@@ -165,31 +165,44 @@ function Bar(key,signed){
 }
 const wall=Bar("wall",false), ins=Bar("ins",true);
 let liveNow=false, sent=0, accepted=0;
-async function sendKey(k){
+const keyRequests = new Set();
+async function sendKey(k,tap=false){
+  if(keyRequests.has(k))return;
+  keyRequests.add(k);
   sent++; document.getElementById("ctl-sent").textContent=sent;
   document.getElementById("ctl-last").textContent=liveNow?"last: "+k.toUpperCase():"simulation not connected - start it first";
   try{
-    const r=await fetch("/command",{method:"POST",headers:{"Content-Type":"application/json","X-Requested-With":"fetch"},body:JSON.stringify({key:k})});
+    const r=await fetch("/command",{method:"POST",headers:{"Content-Type":"application/json","X-Requested-With":"fetch"},body:JSON.stringify({key:k,tap}),signal:AbortSignal.timeout(800)});
     if(r.ok){accepted++;document.getElementById("ctl-ok").textContent=accepted;}
     else document.getElementById("ctl-last").textContent="server rejected the command (HTTP "+r.status+")";
   }catch(e){document.getElementById("ctl-last").textContent="could not reach the display server: "+e;}
+  finally{keyRequests.delete(k);}
 }
-const repeat={};
+const held=new Map();
+function startKey(k){
+  if(held.has(k))return;
+  const btn=document.querySelector(`#controls button[data-k="${k}"]`);
+  btn?.classList.add("down");
+  sendKey(k,true);
+  held.set(k,setInterval(()=>sendKey(k),80));
+}
+function stopKey(k){
+  clearInterval(held.get(k)); held.delete(k);
+  document.querySelector(`#controls button[data-k="${k}"]`)?.classList.remove("down");
+}
 document.querySelectorAll("#controls button").forEach(btn=>{
   const k=btn.dataset.k;
-  const start=()=>{if(repeat[k])return;btn.classList.add("down");sendKey(k);repeat[k]=setInterval(()=>sendKey(k),80);};
-  const stop=()=>{clearInterval(repeat[k]);repeat[k]=null;btn.classList.remove("down");};
-  btn.addEventListener("mousedown",start);
-  ["mouseup","mouseleave"].forEach(ev=>btn.addEventListener(ev,stop));
+  btn.addEventListener("pointerdown",e=>{btn.setPointerCapture(e.pointerId);startKey(k);});
+  ["pointerup","pointercancel","lostpointercapture"].forEach(ev=>btn.addEventListener(ev,()=>stopKey(k)));
 });
 document.addEventListener("keydown",e=>{
   if(e.metaKey||e.ctrlKey||e.altKey||["INPUT","SELECT","TEXTAREA"].includes(document.activeElement.tagName))return;
   const k=e.key.length===1?e.key.toLowerCase():"";
-  if("daeq".includes(k)&&k){e.preventDefault();sendKey(k);
-    const btn=document.querySelector(`#controls button[data-k="${k}"]`);btn.classList.add("down");}
+  if(k&&"daeq".includes(k)){e.preventDefault();if(!e.repeat)startKey(k);}
 });
 document.addEventListener("keyup",e=>{
-  const btn=document.querySelector(`#controls button[data-k="${e.key.toLowerCase()}"]`);if(btn&&!repeat[btn.dataset.k])btn.classList.remove("down");});
+  const k=e.key.toLowerCase();if(held.has(k))stopKey(k);});
+window.addEventListener("blur",()=>held.forEach((_,k)=>stopKey(k)));
 let configured=false;
 const dot=document.getElementById("dot"),stext=document.getElementById("stext");
 const setv=(id,t)=>document.getElementById(id).textContent=t;
@@ -210,14 +223,17 @@ async function tick(){
       else{setv("ctl-applied",s.remote_presses);setv("ctl-dropped",s.remote_dropped?"("+s.remote_dropped+" dropped: wire busy)":"");} setv("velocity_mm_s",s.velocity_mm_s.toFixed(1)+" mm/s");}
   }catch(e){dot.className="";stext.textContent="display server unreachable";}
 }
-setInterval(tick,50); tick();
+async function pollState(){await tick();setTimeout(pollState,100);}
+pollState();
 </script></body></html>
 """
 
 
 def udp_listener(sock):
     while True:
-        data, _ = sock.recvfrom(4096)
+        # A full-length XL wire can exceed 4 KiB; UDP discards the rest of a
+        # datagram on a short read, leaving invalid JSON and a frozen display.
+        data, _ = sock.recvfrom(65535)
         try:
             sample = json.loads(data)
         except ValueError:
@@ -280,6 +296,7 @@ class Handler(BaseHTTPRequestHandler):
                     "wire": msg["wire"] if msg else None,
                     "xtip": msg["xtip"] if msg else None,
                     "scene_version": msg["scene_version"] if msg else None,
+                    "frame_time": STATE["wire_received"] if msg else None,
                     "age_s": time.monotonic() - STATE["wire_received"] if msg else None,
                 }, separators=(",", ":")).encode()
             self._send(200, "application/json", body)
@@ -314,17 +331,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = min(int(self.headers.get("Content-Length", 0)), 256)
-            key = str(json.loads(self.rfile.read(length)).get("key", "")).lower()
+            payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict):
+                raise ValueError("expected an object")
+            key = str(payload.get("key", "")).lower()
         except (ValueError, TypeError):
             self._send(400, "text/plain", b"bad request")
             return
         if len(key) != 1 or key not in COMMAND_KEYS:
             self._send(400, "text/plain", b"unknown key")
             return
-        print(f"command {key} from browser", flush=True)
+        tap = payload.get("tap", True) is True
         try:
             COMMAND["socket"].sendto(
-                json.dumps({"key": key}).encode(), ("127.0.0.1", COMMAND["port"]))
+                json.dumps({"key": key, "sent_at": time.monotonic(), "tap": tap}).encode(),
+                ("127.0.0.1", COMMAND["port"]))
         except OSError:
             pass
         self._send(200, "application/json", b'{"ok": true}')
@@ -351,6 +372,7 @@ def main():
     parser.add_argument("--demo", action="store_true",
                         help="feed synthetic data instead of listening for the simulation")
     parser.add_argument("--open", action="store_true", help="open the page in a browser")
+    parser.add_argument("--ready-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     CONFIG["wall_max_mN"] = args.wall_max_mN
@@ -380,6 +402,9 @@ def main():
     print(f"Force display on {url}  "
           f"({'demo data' if args.demo else f'listening for the simulation on udp {args.udp_port}'})",
           flush=True)
+    if args.ready_fd is not None:
+        with os.fdopen(args.ready_fd, "wb") as ready:
+            ready.write(b"1")
     if args.open:
         webbrowser.open(url)
     try:

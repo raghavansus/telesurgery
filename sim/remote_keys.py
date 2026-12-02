@@ -13,12 +13,15 @@ import json
 import os
 import socket
 import sys
+import time
 
 import Sofa
 
 KEYS = "daeq"
 DEFAULT_PORT = 5558
 MAX_BACKLOG_STEPS = 10     # queued presses beyond this are ignored
+REPEAT_MAX_AGE_S = 0.22
+TAP_MAX_AGE_S = 1.5
 
 
 def _shared_socket(port):
@@ -51,6 +54,7 @@ class RemoteKeyController(Sofa.Core.Controller):
         self.port = port
         self.presses = 0
         self.dropped = 0
+        self.manual_poll = False
 
         self._socket = _shared_socket(port)
 
@@ -61,11 +65,16 @@ class RemoteKeyController(Sofa.Core.Controller):
         return abs(cc._pending_rotation) >= MAX_BACKLOG_STEPS * cc.rotation_step
 
     def onAnimateBeginEvent(self, event):
+        if not self.manual_poll:
+            self.poll()
+
+    def poll(self):
+        live = {}
         while True:
             try:
                 data, _ = self._socket.recvfrom(256)
             except OSError:
-                return
+                break
             try:
                 message = json.loads(data)
             except ValueError:
@@ -75,11 +84,25 @@ class RemoteKeyController(Sofa.Core.Controller):
             key = str(message.get("key", "")).lower()
             if key not in KEYS or len(key) != 1:
                 continue
+            if "sent_at" in message:
+                age_limit = TAP_MAX_AGE_S if message.get("tap") is True else REPEAT_MAX_AGE_S
+                sent_at = message["sent_at"]
+                if not isinstance(sent_at, (int, float)) or not 0 <= time.monotonic() - sent_at <= age_limit:
+                    continue
+                axis = "translation" if key in "da" else "rotation"
+                if axis not in live or sent_at >= live[axis][0]:
+                    live[axis] = sent_at, key
+                continue
             if self._backlog_full(key):
                 self.dropped += 1
                 continue
             self.presses += 1
             self.command_controller.onKeypressedEvent({"key": key})
+        for axis, (_, key) in live.items():
+            # Live browser input never builds or plays through a repeat queue.
+            if not getattr(self.command_controller, f"_pending_{axis}"):
+                self.presses += 1
+                self.command_controller.onKeypressedEvent({"key": key})
 
 
 def maybe_attach(rootNode):

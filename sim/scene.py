@@ -96,7 +96,8 @@ def configure_root(rootNode):
 
     rootNode.addObject(
         "CollisionPipeline",
-        depth=6,
+        # Broad-phase hierarchy only; leave collision margins and step caps intact.
+        depth=int(os.environ.get("SOFA_COLLISION_TREE_DEPTH", 6)),
         draw=False,
         verbose=False,
     )

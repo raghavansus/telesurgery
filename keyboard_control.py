@@ -69,6 +69,8 @@ def createScene(rootNode):
 
     from sim.remote_keys import maybe_attach as attach_remote_keys
     remote_keys = attach_remote_keys(rootNode)
+    if remote_keys is not None:
+        rootNode.remote_key_controller = remote_keys
     if remote_keys is not None and hasattr(rootNode, "force_feedback"):
         rootNode.force_feedback.remote_keys = remote_keys
 
@@ -81,6 +83,7 @@ def createScene(rootNode):
 
 def main():
     import argparse
+    import time
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -88,16 +91,50 @@ def main():
         choices=[entry["id"] for entry in PHANTOMS],
     )
     parser.add_argument("--variant", type=int, default=0, choices=[0, 1, 2, 3])
+    parser.add_argument("--headless", action="store_true",
+                        help="run physics without a SOFA window; use the browser or terminal keys")
+    parser.add_argument("--steps", type=int,
+                        help="stop after this many headless steps (for smoke tests)")
     args = parser.parse_args()
+    if args.steps is not None and (not args.headless or args.steps < 1):
+        parser.error("--steps requires --headless and a positive count")
 
     os.environ["PHANTOM_ID"] = str(args.phantom)
     os.environ["PHANTOM_VARIANT"] = str(args.variant)
 
     import Sofa
     import Sofa.Simulation
-    import Sofa.Gui
 
     root = Sofa.Core.Node("root")
+    if args.headless:
+        createScene(root)
+        Sofa.Simulation.init(root)
+        remote_keys = getattr(root, "remote_key_controller", None)
+        if remote_keys is not None:
+            remote_keys.manual_poll = True
+        print("KEYBOARD PHYSICS READY", flush=True)
+        steps = 0
+        try:
+            while args.steps is None or steps < args.steps:
+                started = time.monotonic()
+                dt = float(root.dt.value)
+                # Collect input before the shared command controller runs, not
+                # after it has already drained this step's movement queue.
+                if remote_keys is not None:
+                    remote_keys.poll()
+                Sofa.Simulation.animate(root, dt)
+                steps += 1
+                remaining = dt - (time.monotonic() - started)
+                if remaining > 0:
+                    time.sleep(remaining)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            Sofa.Simulation.unload(root)
+        print(f"KEYBOARD PHYSICS STOPPED | steps={steps}", flush=True)
+        return
+
+    import Sofa.Gui
 
     # Loading SofaGLFW registers the "glfw" GUIManager backend during
     # init; without it only the headless "batch" backend is available.
